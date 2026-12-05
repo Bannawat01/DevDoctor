@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    net::{TcpStream, ToSocketAddrs},
+    env, fs,
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -432,51 +432,183 @@ fn parse_node_major(version: &str) -> Option<u64> {
         .ok()
 }
 
-fn docker_service_findings(path: &Path) -> Vec<Finding> {
+fn docker_compose_diagnostics(path: &Path) -> (Vec<Finding>, Vec<u16>) {
     let Some(output) = cmd_in_dir(
         "docker",
-        &[
-            "compose",
-            "ps",
-            "--all",
-            "--format",
-            "{{.Service}}|{{.State}}|{{.Health}}",
-        ],
+        &["compose", "ps", "--all", "--format", "json"],
+        Some(path),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (findings, published_ports) = parse_docker_compose_output(&output);
+    let local_ports = if docker_context_is_local() {
+        published_ports
+    } else {
+        Vec::new()
+    };
+    (findings, local_ports)
+}
+
+fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u16>) {
+    let mut findings = Vec::new();
+    let mut published_ports = Vec::new();
+    for line in output.lines() {
+        let Ok(container) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let service = container
+            .get("Service")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let state = container
+            .get("State")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let health = container
+            .get("Health")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if service.is_empty() {
+            continue;
+        }
+        if state == "running" {
+            if let Some(publishers) = container
+                .get("Publishers")
+                .and_then(serde_json::Value::as_array)
+            {
+                for publisher in publishers {
+                    let protocol = publisher
+                        .get("Protocol")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let bind_address = publisher
+                        .get("URL")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let Some(port) = publisher
+                        .get("PublishedPort")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|port| u16::try_from(port).ok())
+                    else {
+                        continue;
+                    };
+                    if protocol.eq_ignore_ascii_case("tcp")
+                        && is_ipv4_loopback_reachable_bind(bind_address)
+                        && !published_ports.contains(&port)
+                    {
+                        published_ports.push(port);
+                    }
+                }
+            }
+            if health != "unhealthy" {
+                continue;
+            }
+        }
+        let detail = if health.is_empty() {
+            format!("state={state}")
+        } else {
+            format!("state={state},health={health}")
+        };
+        findings.push(finding(
+            "DOCKER-SERVICE-001",
+            Severity::Warning,
+            "Docker service is not healthy",
+            "Docker",
+            "A Compose service is not in a healthy running state.",
+            vec![format!("service={service}"), detail],
+            Confidence::Confirmed,
+            "Inspect the service logs and configuration; DevDoctor does not restart containers.",
+        ));
+    }
+    (findings, published_ports)
+}
+
+fn docker_context_is_local() -> bool {
+    let context_override = env::var("DOCKER_CONTEXT")
+        .ok()
+        .filter(|context| !context.is_empty());
+    let endpoint = if let Some(context) = context_override {
+        cmd(
+            "docker",
+            &[
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                context.as_str(),
+            ],
+        )
+    } else if let Some(host) = env::var("DOCKER_HOST").ok().filter(|host| !host.is_empty()) {
+        Some(host)
+    } else {
+        let context = cmd("docker", &["context", "show"]);
+        let Some(context) = context else {
+            return false;
+        };
+        cmd(
+            "docker",
+            &[
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                context.as_str(),
+            ],
+        )
+    };
+    endpoint.as_deref().is_some_and(is_local_docker_endpoint)
+}
+
+fn is_local_docker_endpoint(endpoint: &str) -> bool {
+    if endpoint.starts_with("npipe://") || endpoint.starts_with("unix://") {
+        return true;
+    }
+    let Some(authority) = endpoint
+        .strip_prefix("tcp://")
+        .map(|url| url.split('/').next().unwrap_or(""))
+    else {
+        return false;
+    };
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(host, _)| host.trim_start_matches('['))
+            .unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_ipv4_loopback_reachable_bind(address: &str) -> bool {
+    address == "0.0.0.0"
+        || address.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn docker_compose_active_ports(path: &Path) -> Vec<u16> {
+    if !docker_context_is_local() {
+        return Vec::new();
+    }
+    let Some(output) = cmd_in_dir(
+        "docker",
+        &["compose", "ps", "--all", "--format", "json"],
         Some(path),
     ) else {
         return Vec::new();
     };
-    parse_docker_service_findings(&output)
-}
-
-fn parse_docker_service_findings(output: &str) -> Vec<Finding> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(3, '|');
-            let service = fields.next()?.trim();
-            let state = fields.next()?.trim().to_ascii_lowercase();
-            let health = fields.next().unwrap_or("").trim().to_ascii_lowercase();
-            if service.is_empty() || state == "running" && health != "unhealthy" {
-                return None;
-            }
-            let detail = if health.is_empty() {
-                format!("state={state}")
-            } else {
-                format!("state={state},health={health}")
-            };
-            Some(finding(
-                "DOCKER-SERVICE-001",
-                Severity::Warning,
-                "Docker service is not healthy",
-                "Docker",
-                "A Compose service is not in a healthy running state.",
-                vec![format!("service={service}"), detail],
-                Confidence::Confirmed,
-                "Inspect the service logs and configuration; DevDoctor does not restart containers.",
-            ))
-        })
-        .collect()
+    parse_docker_compose_output(&output).1
 }
 fn finding(
     code: &str,
@@ -503,6 +635,7 @@ fn finding(
 pub fn diagnose(path: &Path) -> Report {
     let p = detect_project(path);
     let mut f = Vec::new();
+    let mut active_compose_ports = Vec::new();
     if p.stack.iter().any(|s| s == "Rust") {
         let rust = cmd("rustc", &["-V"]);
         if rust.is_none() {
@@ -571,13 +704,15 @@ pub fn diagnose(path: &Path) -> Report {
                 "Start Docker Desktop or verify permissions.",
             ));
         } else {
-            f.extend(docker_service_findings(path));
+            let (service_findings, published_ports) = docker_compose_diagnostics(path);
+            f.extend(service_findings);
+            active_compose_ports = published_ports;
         }
     }
-    for port in &p.compose_ports {
-        if TcpListenerCheck::busy(*port) {
-            f.push(port_finding(*port));
-        }
+    for port in conflicting_compose_ports(&p.compose_ports, &active_compose_ports, |port| {
+        TcpListenerCheck::busy(port)
+    }) {
+        f.push(port_finding(port));
     }
     f.extend(environment_findings(path, &p));
     Report {
@@ -652,13 +787,27 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
 /// Run only diagnostics whose findings describe configured host ports.
 pub fn diagnose_ports(path: &Path) -> Report {
     let project = detect_project(path);
-    let findings = project
-        .compose_ports
-        .iter()
-        .filter(|port| TcpListenerCheck::busy(**port))
-        .map(|port| port_finding(*port))
+    let active_compose_ports = docker_compose_active_ports(path);
+    let findings =
+        conflicting_compose_ports(&project.compose_ports, &active_compose_ports, |port| {
+            TcpListenerCheck::busy(port)
+        })
+        .into_iter()
+        .map(port_finding)
         .collect();
     Report { project, findings }
+}
+
+fn conflicting_compose_ports(
+    configured_ports: &[u16],
+    active_compose_ports: &[u16],
+    mut listener_busy: impl FnMut(u16) -> bool,
+) -> Vec<u16> {
+    configured_ports
+        .iter()
+        .copied()
+        .filter(|port| !active_compose_ports.contains(port) && listener_busy(*port))
+        .collect()
 }
 
 fn port_finding(port: u16) -> Finding {
@@ -961,6 +1110,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn port_findings_never_serialize_full_process_executable_paths() {
+        let finding = port_finding_with_ownership(
+            15432,
+            OwnershipResult::Owners(vec![PortOwner {
+                pid: 4242,
+                process_name: Some("postgres.exe".into()),
+                executable_path: Some(r"C:\Private\User\postgres.exe".into()),
+            }]),
+        );
+        let json = serde_json::to_string(&finding).unwrap();
+        assert!(
+            json.contains(
+                "owner_pid=4242,process_name=postgres.exe,executable_path_available=true"
+            )
+        );
+        assert!(!json.contains("C:\\Private"));
+        assert!(!json.contains("User\\postgres.exe"));
+    }
+
     #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn unsupported_platform_ownership_is_explicit() {
@@ -1006,16 +1175,63 @@ mod tests {
     }
 
     #[test]
-    fn docker_service_parser_reports_only_unhealthy_states() {
-        let findings = parse_docker_service_findings(
-            "db|running|healthy\napi|exited|\nworker|running|unhealthy\nweb|starting|\ncache|created|\nmalformed\n",
+    fn docker_compose_parser_reports_service_states_and_running_tcp_ports() {
+        let output = concat!(
+            r#"{"Service":"db","State":"running","Health":"healthy","Publishers":[{"URL":"0.0.0.0","PublishedPort":15432,"Protocol":"tcp"}]}"#,
+            "\n",
+            r#"{"Service":"api","State":"exited","Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"worker","State":"running","Health":"unhealthy","Publishers":[{"URL":"127.0.0.1","PublishedPort":18080,"Protocol":"tcp"}]}"#,
+            "\n",
+            r#"{"Service":"web","State":"starting","Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"cache","State":"created","Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"other","State":"running","Health":"","Publishers":[{"URL":"192.0.2.10","PublishedPort":19000,"Protocol":"tcp"},{"URL":"0.0.0.0","PublishedPort":19001,"Protocol":"udp"}]}"#,
+            "\nmalformed\n"
         );
+        let (findings, active_ports) = parse_docker_compose_output(output);
         assert_eq!(findings.len(), 4);
         assert!(findings.iter().all(|f| f.code == "DOCKER-SERVICE-001"));
         assert!(findings[0].evidence.iter().any(|e| e == "service=api"));
         assert!(findings[1].evidence.iter().any(|e| e == "service=worker"));
         assert!(findings[2].evidence.iter().any(|e| e == "service=web"));
         assert!(findings[3].evidence.iter().any(|e| e == "service=cache"));
+        assert_eq!(active_ports, vec![15432, 18080]);
+    }
+
+    #[test]
+    fn own_running_compose_port_is_not_a_conflict_but_external_and_free_ports_are_distinguished() {
+        let running = r#"{"Service":"db","State":"running","Health":"healthy","Publishers":[{"URL":"0.0.0.0","PublishedPort":15432,"Protocol":"tcp"}]}"#;
+        let (_, active_ports) = parse_docker_compose_output(running);
+        assert!(conflicting_compose_ports(&[15432], &active_ports, |_| true).is_empty());
+
+        let stopped = r#"{"Service":"db","State":"exited","Health":"","Publishers":null}"#;
+        let (_, active_ports) = parse_docker_compose_output(stopped);
+        assert_eq!(
+            conflicting_compose_ports(&[15432], &active_ports, |_| true),
+            vec![15432]
+        );
+        assert!(conflicting_compose_ports(&[15432], &active_ports, |_| false).is_empty());
+    }
+
+    #[test]
+    fn only_local_docker_contexts_suppress_local_port_conflicts() {
+        assert!(is_local_docker_endpoint("npipe:////./pipe/docker_engine"));
+        assert!(is_local_docker_endpoint("unix:///var/run/docker.sock"));
+        assert!(is_local_docker_endpoint("tcp://localhost:2375"));
+        assert!(is_local_docker_endpoint("tcp://127.0.0.1:2375"));
+        assert!(!is_local_docker_endpoint("tcp://192.0.2.10:2375"));
+        assert!(!is_local_docker_endpoint("ssh://docker.example"));
+    }
+
+    #[test]
+    fn compose_port_suppression_requires_a_loopback_reachable_tcp_bind() {
+        assert!(is_ipv4_loopback_reachable_bind("0.0.0.0"));
+        assert!(is_ipv4_loopback_reachable_bind("127.0.0.1"));
+        assert!(is_ipv4_loopback_reachable_bind("localhost"));
+        assert!(!is_ipv4_loopback_reachable_bind("192.0.2.10"));
+        assert!(!is_ipv4_loopback_reachable_bind("::"));
     }
     #[cfg(windows)]
     #[test]

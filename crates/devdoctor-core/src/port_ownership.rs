@@ -13,6 +13,71 @@ pub enum OwnershipResult {
     Unavailable,
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_ERROR_ACCESS_DENIED: u32 = 5;
+#[cfg(windows)]
+const WINDOWS_ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+#[cfg(windows)]
+const WINDOWS_TCP_TABLE_QUERY_ATTEMPTS: usize = 3;
+
+#[cfg(any(windows, test))]
+fn windows_ownership_error(status: u32) -> OwnershipResult {
+    if status == WINDOWS_ERROR_ACCESS_DENIED {
+        OwnershipResult::PermissionDenied
+    } else {
+        OwnershipResult::Unavailable
+    }
+}
+
+#[cfg(any(windows, test))]
+fn tcp_table_rows_fit(
+    header_bytes: usize,
+    row_bytes: usize,
+    count: usize,
+    returned_bytes: usize,
+    allocated_bytes: usize,
+) -> bool {
+    count
+        .checked_mul(row_bytes)
+        .and_then(|rows| header_bytes.checked_add(rows))
+        .is_some_and(|required| required <= returned_bytes && required <= allocated_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OwnershipResult, tcp_table_rows_fit, windows_ownership_error};
+
+    #[test]
+    fn tcp_table_bounds_reject_truncated_and_overflowing_row_counts() {
+        assert!(tcp_table_rows_fit(4, 24, 2, 52, 52));
+        assert!(!tcp_table_rows_fit(4, 24, 2, 51, 52));
+        assert!(!tcp_table_rows_fit(4, 24, 2, 52, 51));
+        assert!(!tcp_table_rows_fit(
+            4,
+            usize::MAX,
+            2,
+            usize::MAX,
+            usize::MAX
+        ));
+        assert!(!tcp_table_rows_fit(
+            usize::MAX,
+            1,
+            1,
+            usize::MAX,
+            usize::MAX
+        ));
+    }
+
+    #[test]
+    fn windows_access_denied_is_reported_explicitly() {
+        assert_eq!(
+            windows_ownership_error(5),
+            OwnershipResult::PermissionDenied
+        );
+        assert_eq!(windows_ownership_error(87), OwnershipResult::Unavailable);
+    }
+}
+
 #[cfg(windows)]
 pub fn lookup_tcp_owners(port: u16) -> OwnershipResult {
     windows::lookup(port)
@@ -32,7 +97,7 @@ pub fn lookup_tcp_owners(port: u16) -> OwnershipResult {
 #[cfg(windows)]
 mod windows {
     use super::{OwnershipResult, PortOwner};
-    use std::{path::Path, ptr::null_mut};
+    use std::{mem::size_of, path::Path};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         NetworkManagement::IpHelper::{
@@ -44,11 +109,31 @@ mod windows {
         },
     };
 
+    fn fetch_tcp_table(
+        mut bytes: u32,
+        mut query: impl FnMut(&mut [u32], &mut u32) -> u32,
+    ) -> Result<(Vec<u32>, usize), u32> {
+        for attempt in 0..super::WINDOWS_TCP_TABLE_QUERY_ATTEMPTS {
+            let words = (bytes as usize).div_ceil(size_of::<u32>());
+            let mut buffer = vec![0u32; words];
+            let status = query(&mut buffer, &mut bytes);
+            if status == 0 {
+                return Ok((buffer, bytes as usize));
+            }
+            if status != super::WINDOWS_ERROR_INSUFFICIENT_BUFFER
+                || attempt + 1 == super::WINDOWS_TCP_TABLE_QUERY_ATTEMPTS
+            {
+                return Err(status);
+            }
+        }
+        unreachable!("the bounded TCP table query loop always returns")
+    }
+
     pub fn lookup(port: u16) -> OwnershipResult {
         let mut bytes = 0u32;
         let status = unsafe {
             GetExtendedTcpTable(
-                null_mut(),
+                std::ptr::null_mut(),
                 &mut bytes,
                 0,
                 AF_INET as u32,
@@ -57,25 +142,40 @@ mod windows {
             )
         };
         if status != 122 || bytes == 0 {
-            return OwnershipResult::Unavailable;
+            return super::windows_ownership_error(status);
         }
-        let mut buffer = vec![0u8; bytes as usize];
-        let status = unsafe {
+        let (rows_buffer, returned_bytes) = match fetch_tcp_table(bytes, |buffer, bytes| unsafe {
             GetExtendedTcpTable(
                 buffer.as_mut_ptr().cast(),
-                &mut bytes,
+                bytes,
                 0,
                 AF_INET as u32,
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             )
+        }) {
+            Ok(table) => table,
+            Err(status) => return super::windows_ownership_error(status),
         };
-        if status != 0 {
+        let table = rows_buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+        let count = unsafe { std::ptr::addr_of!((*table).dwNumEntries).read_unaligned() as usize };
+        let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let row_size =
+            size_of::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>();
+        if !super::tcp_table_rows_fit(
+            header,
+            row_size,
+            count,
+            returned_bytes,
+            rows_buffer.len() * size_of::<u32>(),
+        ) {
             return OwnershipResult::Unavailable;
         }
-        let table = buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-        let count = unsafe { (*table).dwNumEntries as usize };
-        let rows = unsafe { std::slice::from_raw_parts((*table).table.as_ptr(), count) };
+        let first_row = unsafe {
+            std::ptr::addr_of!((*table).table)
+                .cast::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>()
+        };
+        let rows = unsafe { std::slice::from_raw_parts(first_row, count) };
         let mut owners = Vec::new();
         for row in rows {
             if u16::from_be(row.dwLocalPort as u16) == port && row.dwState == 2 {
@@ -110,6 +210,43 @@ mod windows {
             .and_then(|n| n.to_str())
             .map(str::to_string);
         (name, Some(path))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::fetch_tcp_table;
+        use crate::port_ownership::{
+            WINDOWS_ERROR_INSUFFICIENT_BUFFER, WINDOWS_TCP_TABLE_QUERY_ATTEMPTS,
+        };
+
+        #[test]
+        fn retries_table_growth_with_a_fixed_attempt_limit() {
+            let mut calls = 0;
+            let result = fetch_tcp_table(4, |buffer, bytes| {
+                calls += 1;
+                if calls == 1 {
+                    *bytes = 12;
+                    WINDOWS_ERROR_INSUFFICIENT_BUFFER
+                } else {
+                    assert!(buffer.len() >= 3);
+                    0
+                }
+            });
+            assert!(result.is_ok());
+            assert_eq!(calls, 2);
+        }
+
+        #[test]
+        fn repeated_table_growth_stops_after_three_attempts() {
+            let mut calls = 0;
+            let result = fetch_tcp_table(4, |_, bytes| {
+                calls += 1;
+                *bytes = (*bytes).saturating_add(4);
+                WINDOWS_ERROR_INSUFFICIENT_BUFFER
+            });
+            assert_eq!(result, Err(WINDOWS_ERROR_INSUFFICIENT_BUFFER));
+            assert_eq!(calls, WINDOWS_TCP_TABLE_QUERY_ATTEMPTS);
+        }
     }
 }
 
