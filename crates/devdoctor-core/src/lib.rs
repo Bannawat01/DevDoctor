@@ -59,12 +59,44 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
+fn project_name(path: &Path) -> String {
+    if let Ok(text) = fs::read_to_string(path.join("Cargo.toml")) {
+        if let Ok(manifest) = toml::from_str::<toml::Value>(&text) {
+            if let Some(name) = manifest
+                .get("package")
+                .and_then(|package| package.get("name"))
+                .and_then(toml::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+            {
+                return name.to_string();
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(path.join("package.json")) {
+        if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(name) = manifest
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+            {
+                return name.to_string();
+            }
+        }
+    }
+    path.canonicalize()
+        .ok()
+        .and_then(|resolved| resolved.file_name().map(|name| name.to_owned()))
+        .and_then(|name| name.to_str().map(str::to_owned))
+        .or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "project".into())
+}
+
 pub fn detect_project(path: &Path) -> Project {
-    let name = path
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or("project")
-        .to_string();
+    let name = project_name(path);
     let mut p = Project {
         path: path.display().to_string(),
         name,
@@ -767,6 +799,41 @@ mod tests {
         let p = detect_project(d.path());
         assert_eq!(p.stack.len(), 2);
         assert_eq!(redacted_env(d.path())["TOKEN"], "<redacted>");
+    }
+
+    #[test]
+    fn project_name_prefers_declared_metadata_then_directory() {
+        let cargo = tempdir().unwrap();
+        fs::write(
+            cargo.path().join("Cargo.toml"),
+            "[package]\nname=\"declared-cargo\"\n",
+        )
+        .unwrap();
+        let manifest: toml::Value =
+            toml::from_str(&fs::read_to_string(cargo.path().join("Cargo.toml")).unwrap()).unwrap();
+        assert_eq!(manifest["package"]["name"].as_str(), Some("declared-cargo"));
+        assert_eq!(detect_project(cargo.path()).name, "declared-cargo");
+
+        let node = tempdir().unwrap();
+        fs::write(
+            node.path().join("package.json"),
+            r#"{"name":"declared-node"}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_project(node.path()).name, "declared-node");
+
+        let fallback = tempdir().unwrap();
+        let expected = fallback.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(detect_project(fallback.path()).name, expected);
+    }
+
+    #[test]
+    fn project_name_ignores_malformed_metadata() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("Cargo.toml"), "not valid toml [[").unwrap();
+        fs::write(d.path().join("package.json"), "{not json").unwrap();
+        let expected = d.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(detect_project(d.path()).name, expected);
     }
     #[test]
     fn compose_ports_and_database_mismatch_are_deterministic() {
