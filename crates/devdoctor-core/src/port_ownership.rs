@@ -15,9 +15,9 @@ pub enum OwnershipResult {
 
 #[cfg(any(windows, test))]
 const WINDOWS_ERROR_ACCESS_DENIED: u32 = 5;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const WINDOWS_ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const WINDOWS_TCP_TABLE_QUERY_ATTEMPTS: usize = 3;
 
 #[cfg(any(windows, test))]
