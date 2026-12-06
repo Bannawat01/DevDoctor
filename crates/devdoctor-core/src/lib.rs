@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env, fs,
-    net::{IpAddr, TcpStream, ToSocketAddrs},
+    io::Read,
+    net::{IpAddr, SocketAddr, TcpStream},
     path::Path,
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const COMMAND_OUTPUT_LIMIT: usize = 16 * 1024;
 
 mod port_ownership;
 pub use port_ownership::{OwnershipResult, PortOwner, lookup_tcp_owners};
@@ -98,7 +102,7 @@ fn project_name(path: &Path) -> String {
 pub fn detect_project(path: &Path) -> Project {
     let name = project_name(path);
     let mut p = Project {
-        path: path.display().to_string(),
+        path: sanitize_path(&path.display().to_string()),
         name,
         ..Default::default()
     };
@@ -156,12 +160,20 @@ fn find_var(s: &str, k: &str) -> Option<String> {
     })
 }
 fn redact_url(url: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("//") {
-        if let Some((_, host)) = rest.rsplit_once('@') {
-            return format!("{scheme}//<redacted>@{host}");
+    let mut redacted = url.to_string();
+    if let Some(scheme_end) = redacted.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = redacted[authority_start..]
+            .find(['/', '?', '#'])
+            .map_or(redacted.len(), |end| authority_start + end);
+        if let Some(at) = redacted[authority_start..authority_end]
+            .rfind('@')
+            .map(|at| authority_start + at)
+        {
+            redacted.replace_range(authority_start..at, "<redacted>");
         }
     }
-    url.to_string()
+    redact_text(&redacted)
 }
 fn parse_ports(s: &str, p: &mut Project) {
     let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(s) else {
@@ -227,9 +239,6 @@ fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
         port.parse().ok()?,
     ))
 }
-fn parse_url_port(url: &str) -> Option<u16> {
-    parse_url_host_port(url).map(|(_, p)| p)
-}
 pub fn resolve_executable(path_entries: &[String], names: &[&str]) -> Vec<String> {
     path_entries
         .iter()
@@ -263,8 +272,14 @@ pub fn linker_diagnostic(
             "PATH",
             "The first link.exe candidate may not match the Rust target toolchain.",
             vec![
-                format!("first_candidate={first}"),
-                format!("candidates={candidates:?}"),
+                format!("first_candidate={}", sanitize_path(first)),
+                format!(
+                    "candidates={:?}",
+                    candidates
+                        .iter()
+                        .map(|path| sanitize_path(path))
+                        .collect::<Vec<_>>()
+                ),
                 format!("target_linker={rustc_linker:?}"),
             ],
             Confidence::Suspected,
@@ -276,44 +291,154 @@ pub fn linker_diagnostic(
 }
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
-    for key in ["password", "token", "secret", "api_key"] {
-        let mut pos = 0;
-        while let Some(found) = out[pos..].to_ascii_lowercase().find(&format!("{key}=")) {
-            let start = pos + found + key.len() + 1;
-            let end = out[start..]
-                .find(['&', ' ', '\n'])
-                .map_or(out.len(), |e| start + e);
-            out.replace_range(start..end, "<redacted>");
-            pos = start + 10;
+    let keys = [
+        "password", "api_key", "apikey", "secret", "token", "auth", "pass",
+    ];
+    let delimiters = ['?', '&', ';', ',', ' ', '\r', '\n', '"', '\''];
+    let mut pos = 0;
+    while pos < out.len() {
+        let lower = out[pos..].to_ascii_lowercase();
+        let next = keys
+            .iter()
+            .filter_map(|key| lower.find(&format!("{key}=")).map(|at| (at, *key)))
+            .filter(|(at, _)| {
+                *at == 0
+                    || out
+                        .as_bytes()
+                        .get(pos + at - 1)
+                        .is_some_and(|byte| delimiters.contains(&char::from(*byte)))
+            })
+            .min_by_key(|(at, _)| *at);
+        let Some((offset, key)) = next else { break };
+        let key_start = pos + offset;
+        let mut value_start = key_start + key.len() + 1;
+        let quote = out[value_start..]
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'));
+        if quote.is_some() {
+            value_start += 1;
         }
+        let end = if let Some(quote) = quote {
+            out[value_start..]
+                .find(quote)
+                .map_or(out.len(), |end| value_start + end)
+        } else {
+            out[value_start..]
+                .find(delimiters)
+                .map_or(out.len(), |end| value_start + end)
+        };
+        out.replace_range(value_start..end, "<redacted>");
+        pos = value_start + "<redacted>".len();
     }
     out
 }
+
+fn sanitize_path(path: &str) -> String {
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .and_then(|home| home.into_string().ok());
+    home.map_or_else(|| path.to_string(), |home| sanitize_path_under(path, &home))
+}
+
+fn sanitize_path_under(path: &str, home: &str) -> String {
+    let path_prefix = path.get(..home.len());
+    if path_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(home))
+        && path
+            .get(home.len()..)
+            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('\\'))
+    {
+        format!("~{}", &path[home.len()..])
+    } else if path.eq_ignore_ascii_case(home) {
+        "~".into()
+    } else {
+        path.into()
+    }
+}
+
+fn local_database_addresses(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") || host == "0.0.0.0" {
+        return Some(vec![
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port)),
+        ]);
+    }
+    let ip = host.parse::<IpAddr>().ok()?;
+    ip.is_loopback().then(|| vec![SocketAddr::new(ip, port)])
+}
+
+fn local_database_reachable(
+    host: &str,
+    port: u16,
+    mut connect: impl FnMut(SocketAddr) -> bool,
+) -> Option<bool> {
+    let addresses = local_database_addresses(host, port)?;
+    Some(addresses.into_iter().any(&mut connect))
+}
+
+fn probe_local_database(host: &str, port: u16) -> Option<bool> {
+    local_database_reachable(host, port, |address| {
+        TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
+    })
+}
+
 fn cmd(program: &str, args: &[&str]) -> Option<String> {
     cmd_in_dir(program, args, None)
 }
 
 fn cmd_in_dir(program: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
-        .current_dir(dir.unwrap_or_else(|| Path::new(".")))
+        .current_dir(dir.unwrap_or_else(|| Path::new(".")));
+    run_command(&mut command, COMMAND_TIMEOUT, COMMAND_OUTPUT_LIMIT)
+}
+
+fn run_command(command: &mut Command, timeout: Duration, output_limit: usize) -> Option<String> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    for _ in 0..20 {
-        if let Ok(Some(status)) = child.try_wait() {
-            if status.success() {
-                let output = child.wait_with_output().ok()?;
-                let stdout = &output.stdout[..output.stdout.len().min(16 * 1024)];
-                return Some(redact_text(String::from_utf8_lossy(stdout).trim()));
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut captured = Vec::with_capacity(output_limit.min(4096));
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = stdout.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
             }
-            return None;
+            let remaining = output_limit.saturating_sub(captured.len());
+            captured.extend_from_slice(&buffer[..read.min(remaining)]);
         }
-        thread::sleep(Duration::from_millis(25));
+        Some(captured)
+    });
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    let output = reader.join().ok()??;
+    if timed_out || !status.is_some_and(|status| status.success()) {
+        return None;
     }
-    let _ = child.kill();
-    None
+    let output = redact_text(String::from_utf8_lossy(&output).trim());
+    let end = output
+        .char_indices()
+        .take_while(|(index, character)| index + character.len_utf8() <= output_limit)
+        .last()
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    Some(output[..end].to_string())
 }
 
 fn node_findings(path: &Path) -> Vec<Finding> {
@@ -692,7 +817,29 @@ pub fn diagnose(path: &Path) -> Report {
         f.extend(node_findings(path));
     }
     if p.stack.iter().any(|s| s == "Docker") {
-        if cmd("docker", &["info", "--format", "{{.ServerVersion}}"]).is_none() {
+        if cmd("docker", &["--version"]).is_none() {
+            f.push(finding(
+                "DOCKER-ENGINE-001",
+                Severity::Warning,
+                "Docker engine unavailable",
+                "Docker",
+                "Compose configuration exists but Docker engine could not be queried.",
+                vec![],
+                Confidence::Suspected,
+                "Start Docker Desktop or verify permissions.",
+            ));
+        } else if !docker_context_is_local() {
+            f.push(finding(
+                "DOCKER-REMOTE-001",
+                Severity::Info,
+                "Remote Docker context was not inspected",
+                "Docker",
+                "The selected Docker endpoint is not local, so DevDoctor skipped daemon and service inspection.",
+                vec![],
+                Confidence::Confirmed,
+                "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
+            ));
+        } else if cmd("docker", &["info", "--format", "{{.ServerVersion}}"]).is_none() {
             f.push(finding(
                 "DOCKER-ENGINE-001",
                 Severity::Warning,
@@ -743,8 +890,11 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
         ));
     }
     if let Some(url) = &project.database_url {
-        if let Some(port) = parse_url_port(url) {
-            if !project.compose_db_ports.is_empty() && !project.compose_db_ports.contains(&port) {
+        let endpoint = parse_url_host_port(url);
+        if let Some((host, port)) = endpoint.as_ref()
+            && local_database_addresses(host, *port).is_some()
+        {
+            if !project.compose_db_ports.is_empty() && !project.compose_db_ports.contains(port) {
                 findings.push(finding(
                     "ENV-DATABASE-001",
                     Severity::Warning,
@@ -760,25 +910,19 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
                 ));
             }
         }
-        if let Some((host, port)) = parse_url_host_port(url) {
-            let reachable = format!("{host}:{port}")
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut a| a.next())
-                .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok())
-                .is_some();
-            if !reachable {
-                findings.push(finding(
-                    "POSTGRES-CONNECT-001",
-                    Severity::Warning,
-                    "PostgreSQL endpoint is unreachable",
-                    "PostgreSQL",
-                    "A read-only TCP connectivity check could not reach the configured endpoint.",
-                    vec![format!("host={host}"), format!("port={port}")],
-                    Confidence::Confirmed,
-                    "Start the database or correct the redacted endpoint configuration.",
-                ));
-            }
+        if let Some((host, port)) = endpoint
+            && probe_local_database(&host, port) == Some(false)
+        {
+            findings.push(finding(
+                "POSTGRES-CONNECT-001",
+                Severity::Warning,
+                "PostgreSQL endpoint is unreachable",
+                "PostgreSQL",
+                "A read-only TCP connectivity check could not reach the configured local endpoint.",
+                vec![format!("host={host}"), format!("port={port}")],
+                Confidence::Confirmed,
+                "Start the database or correct the redacted endpoint configuration.",
+            ));
         }
     }
     findings
@@ -850,11 +994,7 @@ struct TcpListenerCheck;
 impl TcpListenerCheck {
     fn busy(port: u16) -> bool {
         TcpStream::connect_timeout(
-            &format!("127.0.0.1:{port}")
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut x| x.next())
-                .unwrap_or(([127, 0, 0, 1], 0).into()),
+            &SocketAddr::from(([127, 0, 0, 1], port)),
             Duration::from_millis(100),
         )
         .is_ok()
@@ -870,6 +1010,10 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static str)> {
         "DOCKER-ENGINE-001" => Some((
             "Docker engine unavailable",
             "Start Docker Desktop and retry.",
+        )),
+        "DOCKER-REMOTE-001" => Some((
+            "Remote Docker context was not inspected",
+            "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
         )),
         "DOCKER-SERVICE-001" => Some((
             "Docker service is not healthy",
@@ -909,7 +1053,7 @@ pub fn redacted_env(path: &Path) -> BTreeMap<String, String> {
         for l in s.lines() {
             if let Some((k, v)) = l.split_once('=') {
                 let k = k.trim();
-                if !k.is_empty() {
+                if !k.is_empty() && !k.starts_with('#') {
                     m.insert(
                         k.to_string(),
                         if v.trim().is_empty() {
@@ -1004,6 +1148,48 @@ mod tests {
         assert!(r.findings.iter().any(|f| f.code == "POSTGRES-CONNECT-001"));
         let json = serde_json::to_string(&r).unwrap();
         assert!(!json.contains(":p@"));
+    }
+
+    #[test]
+    fn remote_database_hosts_are_never_resolved_or_probed() {
+        assert_eq!(
+            local_database_reachable("db.example.invalid", 5432, |_| {
+                panic!("remote endpoint must not be probed")
+            }),
+            None
+        );
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join(".env"),
+            "DATABASE_URL=postgres://user:secret@db.example.invalid:5432/app?token=query-secret\n",
+        )
+        .unwrap();
+        let report = diagnose_environment(d.path());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.code != "POSTGRES-CONNECT-001")
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("secret"));
+        assert!(!json.contains("query-secret"));
+    }
+
+    #[test]
+    fn localhost_tries_both_loopback_families_without_dns() {
+        let mut attempted = Vec::new();
+        assert_eq!(
+            local_database_reachable("localhost", 5432, |address| {
+                attempted.push(address);
+                address.is_ipv6()
+            }),
+            Some(true)
+        );
+        assert_eq!(attempted.len(), 2);
+        assert!(attempted[0].ip().is_ipv4());
+        assert!(attempted[1].ip().is_ipv6());
+        assert_eq!(local_database_reachable("192.0.2.10", 5432, |_| true), None);
     }
 
     #[test]
@@ -1162,6 +1348,32 @@ mod tests {
             "token=<redacted> password=<redacted>"
         );
     }
+
+    #[test]
+    fn redacts_url_query_credentials_and_crlf_quoted_text() {
+        assert_eq!(
+            redact_url(
+                "postgres://alice:pw@localhost:5432/db?password=one&token=two&sslmode=require"
+            ),
+            "postgres://<redacted>@localhost:5432/db?password=<redacted>&token=<redacted>&sslmode=require"
+        );
+        assert_eq!(
+            redact_text("TOKEN=abc\r\nAPI_KEY=\"secret,value\";password=hidden"),
+            "TOKEN=<redacted>\r\nAPI_KEY=\"<redacted>\";password=<redacted>"
+        );
+    }
+
+    #[test]
+    fn paths_under_the_user_home_are_shortened_in_reports() {
+        let home = ["C:", "Users", "Alice"].join("\\");
+        let project = format!("{home}\\repo");
+        let adjacent = format!("{home}2\\repo");
+        assert_eq!(
+            sanitize_path_under(&project, &home),
+            format!("~{}", &project[home.len()..])
+        );
+        assert_eq!(sanitize_path_under(&adjacent, &home), adjacent);
+    }
     #[test]
     fn every_emitted_rust_code_is_explainable() {
         assert!(explain("RUST-TOOLCHAIN-OK").is_some());
@@ -1233,11 +1445,61 @@ mod tests {
         assert!(!is_ipv4_loopback_reachable_bind("192.0.2.10"));
         assert!(!is_ipv4_loopback_reachable_bind("::"));
     }
-    #[cfg(windows)]
     #[test]
-    fn subprocess_timeout_is_bounded() {
+    fn subprocess_fixture_child() {
+        match env::var("DEVDOC_TEST_CHILD_MODE").as_deref() {
+            Ok("large") => {
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&vec![b'x'; COMMAND_OUTPUT_LIMIT * 8])
+                    .unwrap();
+            }
+            Ok("sleep") => {
+                if let Some(path) = env::var_os("DEVDOC_TEST_CHILD_MARKER") {
+                    fs::write(path, std::process::id().to_string()).unwrap();
+                }
+                thread::sleep(Duration::from_secs(10));
+            }
+            _ => {}
+        }
+    }
+
+    fn fixture_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::subprocess_fixture_child", "--nocapture"])
+            .env("DEVDOC_TEST_CHILD_MODE", mode);
+        command
+    }
+
+    #[test]
+    fn subprocess_drains_large_stdout_and_caps_captured_bytes() {
+        let output = run_command(
+            &mut fixture_command("large"),
+            Duration::from_secs(5),
+            COMMAND_OUTPUT_LIMIT,
+        )
+        .expect("child should finish despite output exceeding the OS pipe buffer");
+        assert!(output.len() <= COMMAND_OUTPUT_LIMIT);
+        assert!(output.len() > COMMAND_OUTPUT_LIMIT - 128);
+    }
+
+    #[test]
+    fn subprocess_timeout_kills_and_waits_for_child() {
+        let marker = tempdir().unwrap();
+        let marker_path = marker.path().join("child.pid");
+        let mut command = fixture_command("sleep");
+        command.env("DEVDOC_TEST_CHILD_MARKER", &marker_path);
         let started = std::time::Instant::now();
-        assert!(cmd("cmd", &["/C", "ping -n 4 127.0.0.1 >nul"]).is_none());
+        assert!(
+            run_command(
+                &mut command,
+                Duration::from_millis(100),
+                COMMAND_OUTPUT_LIMIT
+            )
+            .is_none()
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(marker_path.is_file(), "child started before timeout");
     }
 }

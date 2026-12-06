@@ -26,20 +26,20 @@ struct DevDoctor;
 #[tool_router]
 impl DevDoctor {
     #[tool(description = "Run all read-only diagnostics for a local project.")]
-    fn diagnose_project(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
-        report(&args.path)
+    async fn diagnose_project(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
+        report_blocking(args.path, diagnose).await
     }
     #[tool(description = "Inspect Rust and Node toolchain diagnostics for a local project.")]
-    fn check_toolchain(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
-        report(&args.path)
+    async fn check_toolchain(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
+        report_blocking(args.path, diagnose).await
     }
     #[tool(description = "Inspect declared environment configuration without revealing values.")]
-    fn check_environment(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
-        report_with(&args.path, diagnose_environment)
+    async fn check_environment(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
+        report_blocking(args.path, diagnose_environment).await
     }
     #[tool(description = "Inspect only configured local project ports.")]
-    fn check_ports(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
-        report_with(&args.path, diagnose_ports)
+    async fn check_ports(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
+        report_blocking(args.path, diagnose_ports).await
     }
     #[tool(description = "Explain a stable DevDoctor finding code.")]
     fn explain_finding(&self, Parameters(args): Parameters<ExplainArgs>) -> String {
@@ -59,8 +59,14 @@ impl ServerHandler for DevDoctor {
             )
     }
 }
-fn report(path: &str) -> CallToolResult {
-    report_with(path, diagnose)
+async fn report_blocking(
+    path: String,
+    diagnostics: fn(&std::path::Path) -> devdoctor_core::Report,
+) -> CallToolResult {
+    match tokio::task::spawn_blocking(move || report_with(&path, diagnostics)).await {
+        Ok(result) => result,
+        Err(_) => CallToolResult::error(vec![ContentBlock::text("diagnostic worker failed")]),
+    }
 }
 
 fn report_with(
@@ -208,6 +214,26 @@ mod tests {
                 .any(|finding| finding.code == "RUST-TOOLCHAIN-OK")
         );
 
+        let secrets = tempdir()?;
+        fs::write(
+            secrets.path().join(".env"),
+            "DATABASE_URL=postgres://user:database-password@remote.example.invalid:5432/app?token=query-token\n",
+        )?;
+        fs::write(
+            secrets.path().join("Cargo.toml"),
+            "[package]\nname='secrets'\n",
+        )?;
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("check_environment").with_arguments(arguments(
+                    serde_json::json!({"path": secrets.path().display().to_string()}),
+                )),
+            )
+            .await?;
+        let response = text(&result);
+        assert!(!response.contains("database-password"));
+        assert!(!response.contains("query-token"));
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let ports = tempdir()?;
@@ -317,5 +343,26 @@ mod tests {
         client.cancel().await?;
         server.await??;
         Ok(())
+    }
+
+    fn slow_diagnostics(_path: &std::path::Path) -> devdoctor_core::Report {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        devdoctor_core::Report {
+            project: devdoctor_core::Project::default(),
+            findings: Vec::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn diagnostic_work_does_not_block_the_mcp_runtime_thread() {
+        let dir = tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let report = tokio::spawn(report_blocking(
+            dir.path().display().to_string(),
+            slow_diagnostics,
+        ));
+        tokio::task::yield_now().await;
+        assert!(start.elapsed() < std::time::Duration::from_millis(250));
+        assert_eq!(report.await.unwrap().is_error, Some(false));
     }
 }
