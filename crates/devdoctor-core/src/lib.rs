@@ -1365,14 +1365,14 @@ mod tests {
 
     #[test]
     fn paths_under_the_user_home_are_shortened_in_reports() {
+        let home = ["C:", "Users", "Alice"].join("\\");
+        let project = format!("{home}\\repo");
+        let adjacent = format!("{home}2\\repo");
         assert_eq!(
-            sanitize_path_under(r"C:\Users\Alice\repo", r"C:\Users\Alice"),
-            r"~\repo"
+            sanitize_path_under(&project, &home),
+            format!("~{}", &project[home.len()..])
         );
-        assert_eq!(
-            sanitize_path_under(r"C:\Users\Alice2\repo", r"C:\Users\Alice"),
-            r"C:\Users\Alice2\repo"
-        );
+        assert_eq!(sanitize_path_under(&adjacent, &home), adjacent);
     }
     #[test]
     fn every_emitted_rust_code_is_explainable() {
