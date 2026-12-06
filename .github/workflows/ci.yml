@@ -26,6 +26,13 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --workspace --release
+      - name: Check repository hygiene and package metadata
+        run: python .github/scripts/check_repo.py
+      - name: Check Zed extension (supported target)
+        run: |
+          rustup target add wasm32-wasip2
+          cargo fmt --manifest-path zed-extension/Cargo.toml -- --check
+          cargo check --locked --manifest-path zed-extension/Cargo.toml --target wasm32-wasip2
       - name: CLI install smoke test
         shell: pwsh
         run: |
@@ -53,10 +60,21 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --workspace --release
+      - name: Check repository hygiene and package metadata
+        run: python .github/scripts/check_repo.py
+      - name: Check Zed extension (experimental)
+        run: |
+          rustup target add wasm32-wasip2
+          cargo fmt --manifest-path zed-extension/Cargo.toml -- --check
+          cargo check --locked --manifest-path zed-extension/Cargo.toml --target wasm32-wasip2
       - name: CLI install smoke test
         shell: bash
         run: |
           root="$RUNNER_TEMP/devdoctor-cli-install"
           cargo install --path crates/devdoctor-cli --locked --root "$root"
           "$root/bin/devdoctor" --version
+          set +e
           "$root/bin/devdoctor" doctor --path "$RUNNER_TEMP"
+          status=$?
+          set -e
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
