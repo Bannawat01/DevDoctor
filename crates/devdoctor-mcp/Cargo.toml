@@ -17,9 +17,10 @@ serde.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
 tokio.workspace = true
-devdoctor-core = { version = "0.1.0", path = "../devdoctor-core" }
+devdoctor-core = { version = "0.1.2", path = "../devdoctor-core" }
 
 [dev-dependencies]
 tempfile.workspace = true
+toml.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 tokio = { workspace = true, features = ["io-util"] }
