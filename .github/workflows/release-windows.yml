@@ -3,25 +3,40 @@ name: Windows release
 on:
   push:
     tags:
+      - 'v*.*.*'
       - 'v*.*.*-*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    name: Package Windows release
+  build:
+    name: Verify and package Windows release
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
       - name: Build release binaries
         run: cargo build --workspace --release
+      - name: Check repository hygiene and package metadata
+        run: python .github/scripts/check_repo.py
       - name: Package binaries and documentation
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = '${{ github.ref_name }}'
+          $version = $env:RELEASE_TAG
           $name = "devdoctor-windows-x86_64-$version"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Path $stage | Out-Null
@@ -30,11 +45,47 @@ jobs:
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           "$hash  $([IO.Path]::GetFileName($zip))" | Set-Content -Encoding ascii "$zip.sha256"
-      - name: Publish prerelease
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: devdoctor-windows-release
+          path: |
+            ${{ runner.temp }}/devdoctor-windows-x86_64-${{ github.ref_name }}.zip
+            ${{ runner.temp }}/devdoctor-windows-x86_64-${{ github.ref_name }}.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: devdoctor-windows-release
+          path: ${{ runner.temp }}
+
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $name = "devdoctor-windows-x86_64-${{ github.ref_name }}"
-          gh release create "${{ github.ref_name }}" "$env:RUNNER_TEMP/$name.zip" "$env:RUNNER_TEMP/$name.zip.sha256" --repo "${{ github.repository }}" --title "${{ github.ref_name }}" --prerelease --generate-notes
+          $name = "devdoctor-windows-x86_64-$env:RELEASE_TAG"
+          $ghReleaseArgs = @(
+            'release', 'create', $env:RELEASE_TAG,
+            "$env:RUNNER_TEMP/$name.zip",
+            "$env:RUNNER_TEMP/$name.zip.sha256",
+            '--repo', $env:GH_REPO,
+            '--title', $env:RELEASE_TAG,
+            '--generate-notes',
+            '--verify-tag'
+          )
+          if ($env:RELEASE_TAG.Contains('-')) { $ghReleaseArgs += '--prerelease' }
+          & gh @ghReleaseArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

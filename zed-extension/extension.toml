@@ -1,7 +1,7 @@
 id = "devdoctor-mcp-server"
 name = "DevDoctor MCP Server"
 description = "Local, read-only developer environment diagnostics for Zed."
-version = "0.1.0"
+version = "0.1.2"
 schema_version = 1
 authors = ["Bannawat Rattanarak"]
 repository = "https://github.com/Bannawat01/DevDoctor"

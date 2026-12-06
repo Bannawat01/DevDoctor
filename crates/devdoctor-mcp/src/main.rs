@@ -3,7 +3,7 @@ use devdoctor_core::{diagnose, diagnose_environment, diagnose_ports, explain};
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
@@ -49,12 +49,16 @@ impl DevDoctor {
         )
     }
 }
-#[tool_handler(
-    name = "devdoctor",
-    version = "0.1.2",
-    instructions = "Read-only local developer environment diagnostics. Never modifies project files or environment state."
-)]
-impl ServerHandler for DevDoctor {}
+#[tool_handler]
+impl ServerHandler for DevDoctor {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("devdoctor", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Read-only local developer environment diagnostics. Never modifies project files or environment state.",
+            )
+    }
+}
 fn report(path: &str) -> CallToolResult {
     report_with(path, diagnose)
 }
@@ -90,6 +94,14 @@ mod tests {
     use rmcp::model::CallToolRequestParams;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn server_info_version_matches_package_version() {
+        assert_eq!(
+            DevDoctor.get_info().server_info.version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 
     fn arguments(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
         value.as_object().unwrap().clone()
