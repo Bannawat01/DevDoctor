@@ -9,6 +9,9 @@ readme = "../../README.md"
 keywords = ["developer-tools", "diagnostics", "rust", "docker"]
 categories = ["command-line-utilities", "development-tools"]
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [[bin]]
 name = "devdoctor"
 path = "src/main.rs"
