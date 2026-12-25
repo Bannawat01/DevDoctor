@@ -21,6 +21,140 @@ const COMMAND_OUTPUT_LIMIT: usize = 16 * 1024;
 mod port_ownership;
 pub use port_ownership::{OwnershipResult, PortOwner, lookup_tcp_owners};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingCode {
+    RustToolchainOk,
+    RustToolchainUnavailable,
+    RustLinkerSuspicious,
+    NodeToolchainUnavailable,
+    NodeEngineMismatch,
+    NodeMultipleLockfiles,
+    NodePmMismatch,
+    NodeDepsMissing,
+    NodeConfigInvalid,
+    DockerEngineUnavailable,
+    DockerRemoteContext,
+    DockerServiceUnhealthy,
+    PortConflict,
+    EnvDatabaseMismatch,
+    EnvMissing,
+    PostgresConnectFailed,
+}
+
+impl FindingCode {
+    pub const ALL: &'static [Self] = &[
+        Self::RustToolchainOk,
+        Self::RustToolchainUnavailable,
+        Self::RustLinkerSuspicious,
+        Self::NodeToolchainUnavailable,
+        Self::NodeEngineMismatch,
+        Self::NodeMultipleLockfiles,
+        Self::NodePmMismatch,
+        Self::NodeDepsMissing,
+        Self::NodeConfigInvalid,
+        Self::DockerEngineUnavailable,
+        Self::DockerRemoteContext,
+        Self::DockerServiceUnhealthy,
+        Self::PortConflict,
+        Self::EnvDatabaseMismatch,
+        Self::EnvMissing,
+        Self::PostgresConnectFailed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RustToolchainOk => "RUST-TOOLCHAIN-OK",
+            Self::RustToolchainUnavailable => "RUST-TOOLCHAIN-001",
+            Self::RustLinkerSuspicious => "RUST-LINKER-001",
+            Self::NodeToolchainUnavailable => "NODE-TOOLCHAIN-001",
+            Self::NodeEngineMismatch => "NODE-ENGINE-001",
+            Self::NodeMultipleLockfiles => "NODE-PM-001",
+            Self::NodePmMismatch => "NODE-PM-002",
+            Self::NodeDepsMissing => "NODE-DEPS-001",
+            Self::NodeConfigInvalid => "NODE-CONFIG-001",
+            Self::DockerEngineUnavailable => "DOCKER-ENGINE-001",
+            Self::DockerRemoteContext => "DOCKER-REMOTE-001",
+            Self::DockerServiceUnhealthy => "DOCKER-SERVICE-001",
+            Self::PortConflict => "PORT-CONFLICT-001",
+            Self::EnvDatabaseMismatch => "ENV-DATABASE-001",
+            Self::EnvMissing => "ENV-MISSING-001",
+            Self::PostgresConnectFailed => "POSTGRES-CONNECT-001",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.as_str() == code)
+    }
+
+    pub const fn explanation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::RustToolchainOk => (
+                "Rust compiler available",
+                "No action is required; rerun DevDoctor if the selected toolchain changes.",
+            ),
+            Self::RustToolchainUnavailable => {
+                ("Rust compiler unavailable", "Install Rust with rustup.")
+            }
+            Self::RustLinkerSuspicious => (
+                "Suspicious Windows linker resolution",
+                "Use a matching MSVC or GNU developer environment and verify PATH order.",
+            ),
+            Self::NodeToolchainUnavailable => (
+                "Node.js unavailable",
+                "Install Node.js or use the project's documented runtime.",
+            ),
+            Self::NodeEngineMismatch => (
+                "Node.js version does not satisfy engines",
+                "Use a Node.js version that satisfies package.json engines.node.",
+            ),
+            Self::NodeMultipleLockfiles => (
+                "Multiple Node lockfiles detected",
+                "Keep only the lockfile for the package manager used by this project.",
+            ),
+            Self::NodePmMismatch => (
+                "Node package manager does not match lockfile",
+                "Use the package manager declared by package.json or update the lockfile.",
+            ),
+            Self::NodeDepsMissing => (
+                "Node dependencies are not present",
+                "Install dependencies using the project package manager.",
+            ),
+            Self::NodeConfigInvalid => (
+                "package.json is invalid",
+                "Fix package.json syntax before running the project.",
+            ),
+            Self::DockerEngineUnavailable => (
+                "Docker engine unavailable",
+                "Start Docker Desktop and retry.",
+            ),
+            Self::DockerRemoteContext => (
+                "Remote Docker context was not inspected",
+                "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
+            ),
+            Self::DockerServiceUnhealthy => (
+                "Docker service is not healthy",
+                "Inspect the service logs and configuration; DevDoctor does not restart containers.",
+            ),
+            Self::PortConflict => (
+                "Host port is occupied",
+                "Stop the conflicting local service or change the host mapping.",
+            ),
+            Self::EnvDatabaseMismatch => (
+                "DATABASE_URL port does not match Compose",
+                "Use the published host port.",
+            ),
+            Self::EnvMissing => (".env file is missing", "Create it from .env.example."),
+            Self::PostgresConnectFailed => (
+                "PostgreSQL endpoint is unreachable",
+                "Start the database or correct the redacted endpoint configuration.",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Severity {
@@ -266,7 +400,7 @@ pub fn linker_diagnostic(
     let mismatch = rustc_linker.is_some_and(|l| l.eq_ignore_ascii_case("gnu")) && !suspicious;
     if suspicious || mismatch {
         Some(finding(
-            "RUST-LINKER-001",
+            FindingCode::RustLinkerSuspicious,
             Severity::Warning,
             "Suspicious Windows linker resolution",
             "PATH",
@@ -447,7 +581,7 @@ fn node_findings(path: &Path) -> Vec<Finding> {
     };
     let Ok(package) = serde_json::from_str::<serde_json::Value>(&text) else {
         return vec![finding(
-            "NODE-CONFIG-001",
+            FindingCode::NodeConfigInvalid,
             Severity::Warning,
             "package.json is invalid",
             "Node",
@@ -469,7 +603,7 @@ fn node_findings(path: &Path) -> Vec<Finding> {
             if let Some(minimum) = required.strip_prefix(">=").and_then(parse_node_major) {
                 if actual < minimum {
                     findings.push(finding(
-                        "NODE-ENGINE-001",
+                        FindingCode::NodeEngineMismatch,
                         Severity::Warning,
                         "Node.js version does not satisfy engines",
                         "Node",
@@ -496,7 +630,7 @@ fn node_findings(path: &Path) -> Vec<Finding> {
     .collect::<Vec<_>>();
     if locks.len() > 1 {
         findings.push(finding(
-            "NODE-PM-001",
+            FindingCode::NodeMultipleLockfiles,
             Severity::Warning,
             "Multiple Node lockfiles detected",
             "Node",
@@ -517,7 +651,7 @@ fn node_findings(path: &Path) -> Vec<Finding> {
         if let Some((_, detected)) = locks.first() {
             if declared != *detected {
                 findings.push(finding(
-                    "NODE-PM-001",
+                    FindingCode::NodePmMismatch,
                     Severity::Warning,
                     "Node package manager does not match lockfile",
                     "Node",
@@ -534,7 +668,7 @@ fn node_findings(path: &Path) -> Vec<Finding> {
     }
     if !locks.is_empty() && !path.join("node_modules").is_dir() {
         findings.push(finding(
-            "NODE-DEPS-001",
+            FindingCode::NodeDepsMissing,
             Severity::Warning,
             "Node dependencies are not present",
             "Node",
@@ -640,7 +774,7 @@ fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u16>) {
             format!("state={state},health={health}")
         };
         findings.push(finding(
-            "DOCKER-SERVICE-001",
+            FindingCode::DockerServiceUnhealthy,
             Severity::Warning,
             "Docker service is not healthy",
             "Docker",
@@ -736,7 +870,7 @@ fn docker_compose_active_ports(path: &Path) -> Vec<u16> {
     parse_docker_compose_output(&output).1
 }
 fn finding(
-    code: &str,
+    code: FindingCode,
     severity: Severity,
     title: &str,
     component: &str,
@@ -746,7 +880,7 @@ fn finding(
     recommendation: &str,
 ) -> Finding {
     Finding {
-        code: code.into(),
+        code: code.as_str().into(),
         severity,
         title: title.into(),
         component: component.into(),
@@ -757,105 +891,125 @@ fn finding(
         verified: true,
     }
 }
+
+fn rust_findings(project: &Project) -> Vec<Finding> {
+    if !project.stack.iter().any(|s| s == "Rust") {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let rust = cmd("rustc", &["-V"]);
+    if let Some(version) = rust {
+        findings.push(finding(
+            FindingCode::RustToolchainOk,
+            Severity::Info,
+            "Rust compiler available",
+            "Rust",
+            &version,
+            vec![],
+            Confidence::Confirmed,
+            "No action required.",
+        ));
+    } else {
+        findings.push(finding(
+            FindingCode::RustToolchainUnavailable,
+            Severity::Error,
+            "Rust compiler unavailable",
+            "Rust",
+            "Cargo projects require rustc.",
+            vec!["rustc was not found".into()],
+            Confidence::Confirmed,
+            "Install Rust with rustup; DevDoctor does not install it.",
+        ));
+    }
+    if let Some(host) = cmd("rustc", &["-vV"]) {
+        let target = host.lines().find_map(|l| l.strip_prefix("host: "));
+        if let Some(item) = linker_diagnostic(
+            target.unwrap_or(""),
+            &std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+            None,
+        ) {
+            findings.push(item);
+        }
+    }
+    findings
+}
+
+fn node_domain_findings(path: &Path, project: &Project) -> Vec<Finding> {
+    if !project.stack.iter().any(|s| s == "Node") {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    if cmd("node", &["--version"]).is_none() {
+        findings.push(finding(
+            FindingCode::NodeToolchainUnavailable,
+            Severity::Warning,
+            "Node.js unavailable",
+            "Node",
+            "package.json was detected but node was not found.",
+            vec![],
+            Confidence::Confirmed,
+            "Install Node.js or use the project’s documented runtime.",
+        ));
+    }
+    findings.extend(node_findings(path));
+    findings
+}
+
+fn docker_findings(path: &Path, project: &Project) -> (Vec<Finding>, Vec<u16>) {
+    if !project.stack.iter().any(|s| s == "Docker") {
+        return (Vec::new(), Vec::new());
+    }
+    let mut findings = Vec::new();
+    let mut active_compose_ports = Vec::new();
+    if cmd("docker", &["--version"]).is_none() {
+        findings.push(finding(
+            FindingCode::DockerEngineUnavailable,
+            Severity::Warning,
+            "Docker engine unavailable",
+            "Docker",
+            "Compose configuration exists but Docker engine could not be queried.",
+            vec![],
+            Confidence::Suspected,
+            "Start Docker Desktop or verify permissions.",
+        ));
+    } else if !docker_context_is_local() {
+        findings.push(finding(
+            FindingCode::DockerRemoteContext,
+            Severity::Info,
+            "Remote Docker context was not inspected",
+            "Docker",
+            "The selected Docker endpoint is not local, so DevDoctor skipped daemon and service inspection.",
+            vec![],
+            Confidence::Confirmed,
+            "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
+        ));
+    } else if cmd("docker", &["info", "--format", "{{.ServerVersion}}"]).is_none() {
+        findings.push(finding(
+            FindingCode::DockerEngineUnavailable,
+            Severity::Warning,
+            "Docker engine unavailable",
+            "Docker",
+            "Compose configuration exists but Docker engine could not be queried.",
+            vec![],
+            Confidence::Suspected,
+            "Start Docker Desktop or verify permissions.",
+        ));
+    } else {
+        let (service_findings, published_ports) = docker_compose_diagnostics(path);
+        findings.extend(service_findings);
+        active_compose_ports = published_ports;
+    }
+    (findings, active_compose_ports)
+}
+
 pub fn diagnose(path: &Path) -> Report {
     let p = detect_project(path);
-    let mut f = Vec::new();
-    let mut active_compose_ports = Vec::new();
-    if p.stack.iter().any(|s| s == "Rust") {
-        let rust = cmd("rustc", &["-V"]);
-        if rust.is_none() {
-            f.push(finding(
-                "RUST-TOOLCHAIN-001",
-                Severity::Error,
-                "Rust compiler unavailable",
-                "Rust",
-                "Cargo projects require rustc.",
-                vec!["rustc was not found".into()],
-                Confidence::Confirmed,
-                "Install Rust with rustup; DevDoctor does not install it.",
-            ));
-        } else {
-            f.push(finding(
-                "RUST-TOOLCHAIN-OK",
-                Severity::Info,
-                "Rust compiler available",
-                "Rust",
-                &rust.unwrap(),
-                vec![],
-                Confidence::Confirmed,
-                "No action required.",
-            ));
-        }
-        if let Some(host) = cmd("rustc", &["-vV"]) {
-            let target = host.lines().find_map(|l| l.strip_prefix("host: "));
-            if let Some(finding) = linker_diagnostic(
-                target.unwrap_or(""),
-                &std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>(),
-                None,
-            ) {
-                f.push(finding);
-            }
-        }
-    }
-    if p.stack.iter().any(|s| s == "Node") {
-        if cmd("node", &["--version"]).is_none() {
-            f.push(finding(
-                "NODE-TOOLCHAIN-001",
-                Severity::Warning,
-                "Node.js unavailable",
-                "Node",
-                "package.json was detected but node was not found.",
-                vec![],
-                Confidence::Confirmed,
-                "Install Node.js or use the project’s documented runtime.",
-            ));
-        }
-    }
-    if p.stack.iter().any(|s| s == "Node") {
-        f.extend(node_findings(path));
-    }
-    if p.stack.iter().any(|s| s == "Docker") {
-        if cmd("docker", &["--version"]).is_none() {
-            f.push(finding(
-                "DOCKER-ENGINE-001",
-                Severity::Warning,
-                "Docker engine unavailable",
-                "Docker",
-                "Compose configuration exists but Docker engine could not be queried.",
-                vec![],
-                Confidence::Suspected,
-                "Start Docker Desktop or verify permissions.",
-            ));
-        } else if !docker_context_is_local() {
-            f.push(finding(
-                "DOCKER-REMOTE-001",
-                Severity::Info,
-                "Remote Docker context was not inspected",
-                "Docker",
-                "The selected Docker endpoint is not local, so DevDoctor skipped daemon and service inspection.",
-                vec![],
-                Confidence::Confirmed,
-                "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
-            ));
-        } else if cmd("docker", &["info", "--format", "{{.ServerVersion}}"]).is_none() {
-            f.push(finding(
-                "DOCKER-ENGINE-001",
-                Severity::Warning,
-                "Docker engine unavailable",
-                "Docker",
-                "Compose configuration exists but Docker engine could not be queried.",
-                vec![],
-                Confidence::Suspected,
-                "Start Docker Desktop or verify permissions.",
-            ));
-        } else {
-            let (service_findings, published_ports) = docker_compose_diagnostics(path);
-            f.extend(service_findings);
-            active_compose_ports = published_ports;
-        }
-    }
+    let mut f = rust_findings(&p);
+    f.extend(node_domain_findings(path, &p));
+    let (docker_items, active_compose_ports) = docker_findings(path, &p);
+    f.extend(docker_items);
     for port in conflicting_compose_ports(&p.compose_ports, &active_compose_ports, |port| {
         TcpListenerCheck::busy(port)
     }) {
@@ -866,6 +1020,35 @@ pub fn diagnose(path: &Path) -> Report {
         project: p,
         findings: f,
     }
+}
+
+/// Run only Rust toolchain and PATH linker diagnostics.
+pub fn diagnose_rust(path: &Path) -> Report {
+    let project = detect_project(path);
+    let findings = rust_findings(&project);
+    Report { project, findings }
+}
+
+/// Run only Node.js toolchain, manifest, lockfile, and dependency diagnostics.
+pub fn diagnose_node(path: &Path) -> Report {
+    let project = detect_project(path);
+    let findings = node_domain_findings(path, &project);
+    Report { project, findings }
+}
+
+/// Run only Rust and Node toolchain diagnostics without Docker, port, or environment checks.
+pub fn diagnose_toolchain(path: &Path) -> Report {
+    let project = detect_project(path);
+    let mut findings = rust_findings(&project);
+    findings.extend(node_domain_findings(path, &project));
+    Report { project, findings }
+}
+
+/// Run only Docker engine, context, and Compose service health diagnostics.
+pub fn diagnose_docker(path: &Path) -> Report {
+    let project = detect_project(path);
+    let (findings, _) = docker_findings(path, &project);
+    Report { project, findings }
 }
 
 /// Run only diagnostics whose findings describe environment configuration or its database endpoint.
@@ -879,7 +1062,7 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
     let mut findings = Vec::new();
     if !project.env_example.is_empty() && !path.join(".env").is_file() {
         findings.push(finding(
-            "ENV-MISSING-001",
+            FindingCode::EnvMissing,
             Severity::Warning,
             ".env file is missing",
             "Environment",
@@ -896,7 +1079,7 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
         {
             if !project.compose_db_ports.is_empty() && !project.compose_db_ports.contains(port) {
                 findings.push(finding(
-                    "ENV-DATABASE-001",
+                    FindingCode::EnvDatabaseMismatch,
                     Severity::Warning,
                     "DATABASE_URL port does not match Compose",
                     "PostgreSQL",
@@ -914,7 +1097,7 @@ fn environment_findings(path: &Path, project: &Project) -> Vec<Finding> {
             && probe_local_database(&host, port) == Some(false)
         {
             findings.push(finding(
-                "POSTGRES-CONNECT-001",
+                FindingCode::PostgresConnectFailed,
                 Severity::Warning,
                 "PostgreSQL endpoint is unreachable",
                 "PostgreSQL",
@@ -979,7 +1162,7 @@ fn port_finding_with_ownership(port: u16, ownership: OwnershipResult) -> Finding
         OwnershipResult::Unavailable => evidence.push("owner=unavailable".into()),
     }
     finding(
-        "PORT-CONFLICT-001",
+        FindingCode::PortConflict,
         Severity::Error,
         "Host port is occupied",
         "Ports",
@@ -1001,51 +1184,7 @@ impl TcpListenerCheck {
     }
 }
 pub fn explain(code: &str) -> Option<(&'static str, &'static str)> {
-    match code {
-        "RUST-TOOLCHAIN-OK" => Some((
-            "Rust compiler available",
-            "No action is required; rerun DevDoctor if the selected toolchain changes.",
-        )),
-        "RUST-TOOLCHAIN-001" => Some(("Rust compiler unavailable", "Install Rust with rustup.")),
-        "DOCKER-ENGINE-001" => Some((
-            "Docker engine unavailable",
-            "Start Docker Desktop and retry.",
-        )),
-        "DOCKER-REMOTE-001" => Some((
-            "Remote Docker context was not inspected",
-            "Select a local Docker context if you want DevDoctor to inspect local Compose services.",
-        )),
-        "DOCKER-SERVICE-001" => Some((
-            "Docker service is not healthy",
-            "Inspect the service logs and configuration; DevDoctor does not restart containers.",
-        )),
-        "NODE-ENGINE-001" => Some((
-            "Node.js version does not satisfy engines",
-            "Use a Node.js version that satisfies package.json engines.node.",
-        )),
-        "NODE-PM-001" => Some((
-            "Multiple Node lockfiles detected",
-            "Keep only the lockfile for the package manager used by this project.",
-        )),
-        "NODE-DEPS-001" => Some((
-            "Node dependencies are not present",
-            "Install dependencies using the project package manager.",
-        )),
-        "NODE-CONFIG-001" => Some((
-            "package.json is invalid",
-            "Fix package.json syntax before running the project.",
-        )),
-        "PORT-CONFLICT-001" => Some((
-            "Host port is occupied",
-            "Stop the conflicting local service or change the host mapping.",
-        )),
-        "ENV-DATABASE-001" => Some((
-            "DATABASE_URL port does not match Compose",
-            "Use the published host port.",
-        )),
-        "ENV-MISSING-001" => Some((".env file is missing", "Create it from .env.example.")),
-        _ => None,
-    }
+    FindingCode::from_code(code).map(FindingCode::explanation)
 }
 pub fn redacted_env(path: &Path) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
@@ -1375,9 +1514,82 @@ mod tests {
         assert_eq!(sanitize_path_under(&adjacent, &home), adjacent);
     }
     #[test]
-    fn every_emitted_rust_code_is_explainable() {
-        assert!(explain("RUST-TOOLCHAIN-OK").is_some());
-        assert!(explain("RUST-TOOLCHAIN-001").is_some());
+    fn every_finding_code_is_explainable_and_distinct() {
+        let mut seen = std::collections::BTreeSet::new();
+        for code in FindingCode::ALL {
+            assert!(
+                seen.insert(code.as_str()),
+                "duplicate finding code: {}",
+                code.as_str()
+            );
+            let (title, action) = explain(code.as_str()).unwrap_or_else(|| {
+                panic!("missing explain entry for {}", code.as_str());
+            });
+            assert!(!title.trim().is_empty());
+            assert!(!action.trim().is_empty());
+        }
+        for code in [
+            "RUST-LINKER-001",
+            "NODE-TOOLCHAIN-001",
+            "NODE-PM-002",
+            "POSTGRES-CONNECT-001",
+        ] {
+            assert!(explain(code).is_some(), "expected explain entry for {code}");
+        }
+        assert!(explain("UNKNOWN-CODE-999").is_none());
+    }
+
+    #[test]
+    fn node_package_manager_mismatch_emits_distinct_code() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join("package.json"),
+            r#"{"packageManager":"pnpm@9.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(d.path().join("package-lock.json"), "{}").unwrap();
+        let findings = node_findings(d.path());
+        assert!(findings.iter().any(|f| f.code == "NODE-PM-002"));
+        assert!(!findings.iter().any(|f| f.code == "NODE-PM-001"));
+    }
+
+    #[test]
+    fn domain_helpers_stay_scoped_to_their_own_checks() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("Cargo.toml"), "[package]\nname='mixed'").unwrap();
+        fs::write(d.path().join(".env.example"), "TOKEN=\n").unwrap();
+
+        let toolchain = diagnose_toolchain(d.path());
+        assert!(
+            toolchain
+                .findings
+                .iter()
+                .any(|f| f.code.starts_with("RUST-TOOLCHAIN-"))
+        );
+        assert!(
+            !toolchain
+                .findings
+                .iter()
+                .any(|f| f.code == "ENV-MISSING-001")
+        );
+
+        let rust = diagnose_rust(d.path());
+        assert!(
+            rust.findings
+                .iter()
+                .any(|f| f.code.starts_with("RUST-TOOLCHAIN-"))
+        );
+        assert!(!rust.findings.iter().any(|f| f.code == "ENV-MISSING-001"));
+
+        assert!(diagnose_node(d.path()).findings.is_empty());
+        assert!(diagnose_docker(d.path()).findings.is_empty());
+
+        let node_dir = tempdir().unwrap();
+        fs::write(node_dir.path().join("package.json"), "{invalid").unwrap();
+        fs::write(node_dir.path().join(".env.example"), "TOKEN=\n").unwrap();
+        let node = diagnose_node(node_dir.path());
+        assert!(node.findings.iter().any(|f| f.code == "NODE-CONFIG-001"));
+        assert!(!node.findings.iter().any(|f| f.code == "ENV-MISSING-001"));
     }
     #[test]
     fn malformed_configuration_is_not_a_port_mapping() {
