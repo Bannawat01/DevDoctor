@@ -19,6 +19,12 @@ pub enum FindingCode {
     EnvVarMissing,
     EnvPlaceholderValue,
     PostgresConnectFailed,
+    RedisConnectFailed,
+    GoToolchainOk,
+    GoToolchainUnavailable,
+    PythonToolchainOk,
+    PythonToolchainUnavailable,
+    PythonVenvMissing,
 }
 
 impl FindingCode {
@@ -42,6 +48,12 @@ impl FindingCode {
         Self::EnvVarMissing,
         Self::EnvPlaceholderValue,
         Self::PostgresConnectFailed,
+        Self::RedisConnectFailed,
+        Self::GoToolchainOk,
+        Self::GoToolchainUnavailable,
+        Self::PythonToolchainOk,
+        Self::PythonToolchainUnavailable,
+        Self::PythonVenvMissing,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -65,6 +77,12 @@ impl FindingCode {
             Self::EnvVarMissing => "ENV-VAR-001",
             Self::EnvPlaceholderValue => "ENV-PLACEHOLDER-001",
             Self::PostgresConnectFailed => "POSTGRES-CONNECT-001",
+            Self::RedisConnectFailed => "REDIS-CONNECT-001",
+            Self::GoToolchainOk => "GO-TOOLCHAIN-OK",
+            Self::GoToolchainUnavailable => "GO-TOOLCHAIN-001",
+            Self::PythonToolchainOk => "PYTHON-TOOLCHAIN-OK",
+            Self::PythonToolchainUnavailable => "PYTHON-TOOLCHAIN-001",
+            Self::PythonVenvMissing => "PYTHON-VENV-001",
         }
     }
 
@@ -149,10 +167,41 @@ impl FindingCode {
                 "PostgreSQL endpoint is unreachable",
                 "Start the database or correct the redacted endpoint configuration.",
             ),
+            Self::RedisConnectFailed => (
+                "Redis endpoint is unreachable",
+                "Start Redis or correct the redacted REDIS_URL endpoint configuration.",
+            ),
+            Self::GoToolchainOk => (
+                "Go toolchain available",
+                "No action is required; rerun DevDoctor if the selected toolchain changes.",
+            ),
+            Self::GoToolchainUnavailable => (
+                "Go toolchain unavailable",
+                "Install Go and ensure `go` is on PATH.",
+            ),
+            Self::PythonToolchainOk => (
+                "Python interpreter available",
+                "No action is required; rerun DevDoctor if the selected interpreter changes.",
+            ),
+            Self::PythonToolchainUnavailable => (
+                "Python interpreter unavailable",
+                "Install Python 3 and ensure `python3` or `python` is on PATH.",
+            ),
+            Self::PythonVenvMissing => (
+                "Python virtual environment not detected",
+                "Create or activate a local virtual environment (for example .venv) for isolated Python dependencies.",
+            ),
         }
     }
 }
 
+/// Look up a stable DevDoctor finding code and return its `(title, recommendation)`.
+///
+/// ```
+/// let (title, _action) = devdoctor_core::explain("RUST-TOOLCHAIN-OK").unwrap();
+/// assert_eq!(title, "Rust compiler available");
+/// assert!(devdoctor_core::explain("UNKNOWN-CODE").is_none());
+/// ```
 pub fn explain(code: &str) -> Option<(&'static str, &'static str)> {
     FindingCode::from_code(code).map(FindingCode::explanation)
 }
@@ -185,6 +234,12 @@ mod tests {
             "ENV-VAR-001",
             "ENV-PLACEHOLDER-001",
             "POSTGRES-CONNECT-001",
+            "REDIS-CONNECT-001",
+            "GO-TOOLCHAIN-OK",
+            "GO-TOOLCHAIN-001",
+            "PYTHON-TOOLCHAIN-OK",
+            "PYTHON-TOOLCHAIN-001",
+            "PYTHON-VENV-001",
         ] {
             assert!(explain(code).is_some(), "expected explain entry for {code}");
         }

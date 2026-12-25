@@ -55,7 +55,13 @@ pub fn detect_project(path: &Path) -> Project {
         ..Default::default()
     };
     let exists = |f: &str| path.join(f).is_file();
-    for (f, s) in [("Cargo.toml", "Rust"), ("package.json", "Node")] {
+    for (f, s) in [
+        ("Cargo.toml", "Rust"),
+        ("package.json", "Node"),
+        ("go.mod", "Go"),
+        ("pyproject.toml", "Python"),
+        ("requirements.txt", "Python"),
+    ] {
         if exists(f) {
             p.files.push(f.into());
             if !p.stack.contains(&s.into()) {
@@ -81,6 +87,7 @@ pub fn detect_project(path: &Path) -> Project {
     }
     if let Ok(v) = fs::read_to_string(path.join(".env")) {
         p.database_url = find_var(&v, "DATABASE_URL").map(|v| redact_url(&v));
+        p.redis_url = find_var(&v, "REDIS_URL").map(|v| redact_url(&v));
     }
     p
 }
@@ -272,6 +279,8 @@ pub(crate) fn parse_url_host_port(url: &str) -> Option<(String, u16)> {
     let default_port =
         if scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql") {
             Some(5432_u16)
+        } else if scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss") {
+            Some(6379_u16)
         } else {
             None
         };
@@ -467,5 +476,31 @@ mod tests {
             Some(("::1".into(), 5432))
         );
         assert_eq!(parse_url_host_port("mysql://localhost/db"), None);
+        assert_eq!(
+            parse_url_host_port("redis://localhost"),
+            Some(("localhost".into(), 6379))
+        );
+        assert_eq!(
+            parse_url_host_port("rediss://:secret@127.0.0.1:6380/0"),
+            Some(("127.0.0.1".into(), 6380))
+        );
+    }
+
+    #[test]
+    fn detects_go_python_and_redacts_redis_url() {
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("go.mod"), "module example.com/app\n").unwrap();
+        fs::write(d.path().join("pyproject.toml"), "[project]\nname='app'\n").unwrap();
+        fs::write(
+            d.path().join(".env"),
+            "REDIS_URL=redis://default:redis-secret@localhost:6379/0\n",
+        )
+        .unwrap();
+        let project = detect_project(d.path());
+        assert!(project.stack.iter().any(|s| s == "Go"));
+        assert!(project.stack.iter().any(|s| s == "Python"));
+        let redis_url = project.redis_url.expect("expected redacted redis_url");
+        assert!(!redis_url.contains("redis-secret"));
+        assert!(redis_url.contains("<redacted>"));
     }
 }

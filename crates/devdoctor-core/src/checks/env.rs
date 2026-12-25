@@ -111,6 +111,21 @@ pub(crate) fn environment_findings(
             }));
         }
     }
+    if let Some(url) = &project.redis_url
+        && let Some((host, port)) = parse_url_host_port(url)
+        && local_database_reachable(&host, port, |addr| probe.tcp_connect(addr)) == Some(false)
+    {
+        findings.push(Finding::new(FindingSpec {
+            code: FindingCode::RedisConnectFailed,
+            severity: Severity::Warning,
+            title: "Redis endpoint is unreachable",
+            component: "Redis",
+            explanation: "A read-only TCP connectivity check could not reach the configured local Redis endpoint.",
+            evidence: vec![format!("host={host}"), format!("port={port}")],
+            confidence: Confidence::Confirmed,
+            recommendation: "Start Redis or correct the redacted REDIS_URL endpoint configuration.",
+        }));
+    }
     findings
 }
 
@@ -318,5 +333,39 @@ mod tests {
         let project = detect_project(d.path());
         let findings = environment_findings(d.path(), &project, &MockProbe::default());
         assert!(!findings.iter().any(|f| f.code == "ENV-PLACEHOLDER-001"));
+    }
+
+    #[test]
+    fn local_redis_unreachable_emits_finding_and_remote_redis_is_skipped() {
+        let local = tempdir().unwrap();
+        fs::write(
+            local.path().join(".env"),
+            "REDIS_URL=redis://default:pw@127.0.0.1/0\n",
+        )
+        .unwrap();
+        let project = detect_project(local.path());
+        let findings = environment_findings(local.path(), &project, &MockProbe::default());
+        assert!(findings.iter().any(|f| f.code == "REDIS-CONNECT-001"));
+        assert!(!serde_json::to_string(&findings).unwrap().contains("pw"));
+
+        let remote = tempdir().unwrap();
+        fs::write(
+            remote.path().join(".env"),
+            "REDIS_URL=rediss://default:redis-pass@cache.example.invalid:6380/0\n",
+        )
+        .unwrap();
+        let remote_project = detect_project(remote.path());
+        let remote_findings =
+            environment_findings(remote.path(), &remote_project, &MockProbe::default());
+        assert!(
+            !remote_findings
+                .iter()
+                .any(|f| f.code == "REDIS-CONNECT-001")
+        );
+        assert!(
+            !serde_json::to_string(&remote_project)
+                .unwrap()
+                .contains("redis-pass")
+        );
     }
 }

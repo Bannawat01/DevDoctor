@@ -66,6 +66,8 @@ pub struct Project {
     pub compose_ports: Vec<u16>,
     pub compose_db_ports: Vec<u16>,
     pub database_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

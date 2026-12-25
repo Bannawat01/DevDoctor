@@ -1,6 +1,14 @@
 use crate::project::strip_env_export;
 use std::{collections::BTreeMap, env, fs, path::Path};
 
+/// Redact common secret key-value patterns (`password=`, `token=`, `api_key=`, etc.) from text.
+///
+/// ```
+/// assert_eq!(
+///     devdoctor_core::redact_text("token=abc123 password=hunter2"),
+///     "token=<redacted> password=<redacted>"
+/// );
+/// ```
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
     let keys = [
