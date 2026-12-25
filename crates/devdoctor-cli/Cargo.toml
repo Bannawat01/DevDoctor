@@ -19,4 +19,4 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
-devdoctor-core = { version = "0.1.2", path = "../devdoctor-core" }
+devdoctor-core = { version = "0.1.3", path = "../devdoctor-core" }

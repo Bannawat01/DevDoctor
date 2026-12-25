@@ -1,7 +1,7 @@
 # DevDoctor
 
 [![CI](https://github.com/Bannawat01/DevDoctor/actions/workflows/ci.yml/badge.svg)](https://github.com/Bannawat01/DevDoctor/actions/workflows/ci.yml)
-[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-0.1.2-6f42c1)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Bannawat01%2Fdevdoctor/versions/latest)
+[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-0.1.3-6f42c1)](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.Bannawat01%2Fdevdoctor/versions/latest)
 [![crates.io](https://img.shields.io/crates/v/devdoctor-mcp.svg)](https://crates.io/crates/devdoctor-mcp)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -57,7 +57,7 @@ read-only; it never executes repository scripts or changes project state.
 For a normal installation, install the published CLI:
 
 ```bash
-cargo install devdoctor-cli --version 0.1.2 --locked
+cargo install devdoctor-cli --version 0.1.3 --locked
 devdoctor doctor --path .
 ```
 
@@ -81,7 +81,7 @@ reported, and `2` means invalid invocation or inspection failure.
 Install the published local server:
 
 ```powershell
-cargo install devdoctor-mcp --version 0.1.2 --locked
+cargo install devdoctor-mcp --version 0.1.3 --locked
 ```
 
 In Zed, open **Settings > AI > MCP Servers > Add Local Server** and use:
@@ -112,7 +112,7 @@ The MCP server exposes exactly five tools:
 | `explain_finding` | Explain a stable diagnostic code |
 
 The official Registry entry is `io.github.Bannawat01/devdoctor` and currently
-publishes `devdoctor-mcp 0.1.2` from crates.io.
+publishes `devdoctor-mcp 0.1.3` from crates.io.
 
 ## Example finding
 
