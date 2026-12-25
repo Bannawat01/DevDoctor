@@ -164,12 +164,44 @@ fn check_invalid_area_and_missing_path_exit_two() {
 }
 
 #[test]
+fn check_env_detects_missing_keys_and_placeholders_without_leaking_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".env.example"),
+        "DB_HOST=\nAPI_KEY=\nMISSING_KEY=\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".env"),
+        "DB_HOST=localhost\nAPI_KEY=your_api_key_here\n",
+    )
+    .unwrap();
+
+    let output = devdoctor(&[
+        "check",
+        "env",
+        "--path",
+        dir.path().to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("your_api_key_here"));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["code"] == "ENV-VAR-001"));
+    assert!(findings.iter().any(|f| f["code"] == "ENV-PLACEHOLDER-001"));
+}
+
+#[test]
 fn explain_handles_known_and_unknown_codes() {
     for code in [
         "RUST-LINKER-001",
         "NODE-TOOLCHAIN-001",
         "POSTGRES-CONNECT-001",
         "NODE-PM-002",
+        "ENV-VAR-001",
+        "ENV-PLACEHOLDER-001",
     ] {
         let output = devdoctor(&["explain", code]);
         assert_eq!(

@@ -112,18 +112,27 @@ fn read_env_names(p: &Path) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn parse_env_entries(s: &str) -> Vec<(String, String)> {
+    s.lines()
+        .filter_map(|l| {
+            let trimmed = l.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (raw_key, raw_value) = trimmed.split_once('=')?;
+            let key = strip_env_export(raw_key);
+            if key.is_empty() || key.starts_with('#') {
+                return None;
+            }
+            Some((key.to_string(), parse_env_value(raw_value)))
+        })
+        .collect()
+}
+
 pub(crate) fn find_var(s: &str, k: &str) -> Option<String> {
-    s.lines().find_map(|l| {
-        let trimmed = l.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return None;
-        }
-        let (raw_key, raw_value) = trimmed.split_once('=')?;
-        if strip_env_export(raw_key) != k {
-            return None;
-        }
-        Some(parse_env_value(raw_value))
-    })
+    parse_env_entries(s)
+        .into_iter()
+        .find_map(|(key, value)| (key == k).then_some(value))
 }
 
 fn parse_env_value(raw: &str) -> String {

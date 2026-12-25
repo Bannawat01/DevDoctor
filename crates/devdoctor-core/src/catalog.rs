@@ -16,6 +16,8 @@ pub enum FindingCode {
     PortConflict,
     EnvDatabaseMismatch,
     EnvMissing,
+    EnvVarMissing,
+    EnvPlaceholderValue,
     PostgresConnectFailed,
 }
 
@@ -37,6 +39,8 @@ impl FindingCode {
         Self::PortConflict,
         Self::EnvDatabaseMismatch,
         Self::EnvMissing,
+        Self::EnvVarMissing,
+        Self::EnvPlaceholderValue,
         Self::PostgresConnectFailed,
     ];
 
@@ -58,6 +62,8 @@ impl FindingCode {
             Self::PortConflict => "PORT-CONFLICT-001",
             Self::EnvDatabaseMismatch => "ENV-DATABASE-001",
             Self::EnvMissing => "ENV-MISSING-001",
+            Self::EnvVarMissing => "ENV-VAR-001",
+            Self::EnvPlaceholderValue => "ENV-PLACEHOLDER-001",
             Self::PostgresConnectFailed => "POSTGRES-CONNECT-001",
         }
     }
@@ -131,6 +137,14 @@ impl FindingCode {
                 "Use the published host port.",
             ),
             Self::EnvMissing => (".env file is missing", "Create it from .env.example."),
+            Self::EnvVarMissing => (
+                "Required .env variable is missing",
+                "Add the missing variable keys from .env.example to .env without committing secrets.",
+            ),
+            Self::EnvPlaceholderValue => (
+                ".env contains placeholder values",
+                "Replace placeholder values in .env with real local configuration without committing secrets.",
+            ),
             Self::PostgresConnectFailed => (
                 "PostgreSQL endpoint is unreachable",
                 "Start the database or correct the redacted endpoint configuration.",
@@ -168,6 +182,8 @@ mod tests {
             "RUST-LINKER-001",
             "NODE-TOOLCHAIN-001",
             "NODE-PM-002",
+            "ENV-VAR-001",
+            "ENV-PLACEHOLDER-001",
             "POSTGRES-CONNECT-001",
         ] {
             assert!(explain(code).is_some(), "expected explain entry for {code}");

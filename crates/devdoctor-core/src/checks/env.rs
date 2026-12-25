@@ -2,9 +2,10 @@ use crate::{
     catalog::FindingCode,
     model::{Confidence, Finding, FindingSpec, Project, Severity},
     probe::Probe,
-    project::parse_url_host_port,
+    project::{parse_env_entries, parse_url_host_port},
 };
 use std::{
+    fs,
     net::{IpAddr, SocketAddr},
     path::Path,
 };
@@ -15,7 +16,8 @@ pub(crate) fn environment_findings(
     probe: &dyn Probe,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if !project.env_example.is_empty() && !path.join(".env").is_file() {
+    let env_path = path.join(".env");
+    if !project.env_example.is_empty() && !env_path.is_file() {
         findings.push(Finding::new(FindingSpec {
             code: FindingCode::EnvMissing,
             severity: Severity::Warning,
@@ -26,6 +28,52 @@ pub(crate) fn environment_findings(
             confidence: Confidence::Confirmed,
             recommendation: "Create .env from .env.example without committing secrets.",
         }));
+    } else if env_path.is_file()
+        && let Ok(env_content) = fs::read_to_string(&env_path)
+    {
+        let entries = parse_env_entries(&env_content);
+        if !project.env_example.is_empty() {
+            let mut missing_keys = Vec::new();
+            for key in &project.env_example {
+                if !entries.iter().any(|(present, _)| present == key) && !missing_keys.contains(key)
+                {
+                    missing_keys.push(key.clone());
+                }
+            }
+            if !missing_keys.is_empty() {
+                findings.push(Finding::new(FindingSpec {
+                    code: FindingCode::EnvVarMissing,
+                    severity: Severity::Warning,
+                    title: "Required .env variable is missing",
+                    component: "Environment",
+                    explanation: ".env is present but omits one or more keys declared in .env.example.",
+                    evidence: missing_keys,
+                    confidence: Confidence::Confirmed,
+                    recommendation: "Add the missing variable keys from .env.example to .env without committing secrets.",
+                }));
+            }
+        }
+        let mut placeholder_keys = Vec::new();
+        for (key, value) in &entries {
+            if is_placeholder_value(value) {
+                let item = format!("key={key}");
+                if !placeholder_keys.contains(&item) {
+                    placeholder_keys.push(item);
+                }
+            }
+        }
+        if !placeholder_keys.is_empty() {
+            findings.push(Finding::new(FindingSpec {
+                code: FindingCode::EnvPlaceholderValue,
+                severity: Severity::Warning,
+                title: ".env contains placeholder values",
+                component: "Environment",
+                explanation: "One or more .env variables still appear to hold placeholder values; values are withheld.",
+                evidence: placeholder_keys,
+                confidence: Confidence::Suspected,
+                recommendation: "Replace placeholder values in .env with real local configuration without committing secrets.",
+            }));
+        }
     }
     if let Some(url) = &project.database_url {
         let endpoint = parse_url_host_port(url);
@@ -64,6 +112,52 @@ pub(crate) fn environment_findings(
         }
     }
     findings
+}
+
+fn is_placeholder_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() > 2 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "changeme"
+            | "change_me"
+            | "change-me"
+            | "replace_me"
+            | "replace-me"
+            | "replaceme"
+            | "todo"
+            | "tbd"
+            | "fixme"
+            | "placeholder"
+            | "example"
+            | "xxx"
+            | "xxxx"
+    ) {
+        return true;
+    }
+    if lower.starts_with("your_")
+        || lower.starts_with("your-")
+        || lower.starts_with("your ")
+        || lower.ends_with("_here")
+        || lower.ends_with("-here")
+    {
+        return true;
+    }
+    [
+        "changeme",
+        "change_me",
+        "change-me",
+        "replace_me",
+        "replace-me",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
 }
 
 fn local_database_addresses(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
@@ -149,5 +243,80 @@ mod tests {
         let findings = environment_findings(d.path(), &project, &MockProbe::default());
         assert!(findings.iter().any(|f| f.code == "ENV-DATABASE-001"));
         assert!(findings.iter().any(|f| f.code == "POSTGRES-CONNECT-001"));
+    }
+
+    #[test]
+    fn missing_env_keys_emit_env_var_001_without_env_missing_001() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join(".env.example"),
+            "DB_HOST=\nAPI_KEY=\nEXTRA_KEY=\nEXTRA_KEY=\n",
+        )
+        .unwrap();
+        fs::write(d.path().join(".env"), "export DB_HOST=localhost\n").unwrap();
+        let project = detect_project(d.path());
+        let findings = environment_findings(d.path(), &project, &MockProbe::default());
+        assert!(!findings.iter().any(|f| f.code == "ENV-MISSING-001"));
+        let missing = findings
+            .iter()
+            .find(|f| f.code == "ENV-VAR-001")
+            .expect("expected ENV-VAR-001");
+        assert_eq!(missing.evidence, vec!["API_KEY", "EXTRA_KEY"]);
+    }
+
+    #[test]
+    fn placeholder_env_values_emit_env_placeholder_001_without_leaking_values() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join(".env"),
+            concat!(
+                "A=CHANGE_ME\n",
+                "B=your_api_key_here\n",
+                "C=<insert-token>\n",
+                "DATABASE_URL=postgres://user:replace_me@remote.example.invalid:5432/db\n",
+                "E=TODO\n",
+            ),
+        )
+        .unwrap();
+        let project = detect_project(d.path());
+        let findings = environment_findings(d.path(), &project, &MockProbe::default());
+        let placeholder = findings
+            .iter()
+            .find(|f| f.code == "ENV-PLACEHOLDER-001")
+            .expect("expected ENV-PLACEHOLDER-001");
+        assert_eq!(
+            placeholder.evidence,
+            vec!["key=A", "key=B", "key=C", "key=DATABASE_URL", "key=E"]
+        );
+        let json = serde_json::to_string(&findings).unwrap();
+        for secret in [
+            "CHANGE_ME",
+            "your_api_key_here",
+            "<insert-token>",
+            "replace_me",
+            "TODO",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "placeholder value leaked into JSON: {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_placeholder_env_values_do_not_false_positive() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join(".env"),
+            concat!(
+                "ENDPOINT=https://api.example.invalid\n",
+                "OPTIONAL=\n",
+                "TOKEN=real-token-123\n",
+            ),
+        )
+        .unwrap();
+        let project = detect_project(d.path());
+        let findings = environment_findings(d.path(), &project, &MockProbe::default());
+        assert!(!findings.iter().any(|f| f.code == "ENV-PLACEHOLDER-001"));
     }
 }
