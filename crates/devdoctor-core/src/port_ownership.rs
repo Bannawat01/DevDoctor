@@ -43,7 +43,7 @@ fn tcp_table_rows_fit(
         .is_some_and(|required| required <= returned_bytes && required <= allocated_bytes)
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, test))]
 fn merge_ownership_results(v4: OwnershipResult, v6: OwnershipResult) -> OwnershipResult {
     match (v4, v6) {
         (OwnershipResult::Owners(mut a), OwnershipResult::Owners(b)) => {
