@@ -46,11 +46,11 @@ impl Probe for SystemProbe {
     }
 
     fn tcp_busy(&self, port: u16) -> bool {
-        TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(100),
-        )
-        .is_ok()
+        let timeout = Duration::from_millis(100);
+        let ipv4 = SocketAddr::from(([127, 0, 0, 1], port));
+        let ipv6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+        TcpStream::connect_timeout(&ipv4, timeout).is_ok()
+            || TcpStream::connect_timeout(&ipv6, timeout).is_ok()
     }
 
     fn tcp_connect(&self, addr: SocketAddr) -> bool {

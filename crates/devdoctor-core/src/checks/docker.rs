@@ -139,7 +139,7 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
                         continue;
                     };
                     if protocol.eq_ignore_ascii_case("tcp")
-                        && is_ipv4_loopback_reachable_bind(bind_address)
+                        && is_loopback_reachable_bind(bind_address)
                         && !published_ports.contains(&port)
                     {
                         published_ports.push(port);
@@ -232,12 +232,12 @@ fn is_local_docker_endpoint(endpoint: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_ipv4_loopback_reachable_bind(address: &str) -> bool {
-    address == "0.0.0.0"
-        || address.eq_ignore_ascii_case("localhost")
-        || address
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
+fn is_loopback_reachable_bind(address: &str) -> bool {
+    let trimmed = address.trim().trim_matches(['[', ']']);
+    trimmed == "0.0.0.0"
+        || trimmed == "::"
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -283,11 +283,15 @@ mod tests {
 
     #[test]
     fn compose_port_suppression_requires_a_loopback_reachable_tcp_bind() {
-        assert!(is_ipv4_loopback_reachable_bind("0.0.0.0"));
-        assert!(is_ipv4_loopback_reachable_bind("127.0.0.1"));
-        assert!(is_ipv4_loopback_reachable_bind("localhost"));
-        assert!(!is_ipv4_loopback_reachable_bind("192.0.2.10"));
-        assert!(!is_ipv4_loopback_reachable_bind("::"));
+        assert!(is_loopback_reachable_bind("0.0.0.0"));
+        assert!(is_loopback_reachable_bind("127.0.0.1"));
+        assert!(is_loopback_reachable_bind("localhost"));
+        assert!(is_loopback_reachable_bind("::"));
+        assert!(is_loopback_reachable_bind("[::]"));
+        assert!(is_loopback_reachable_bind("::1"));
+        assert!(is_loopback_reachable_bind("[::1]"));
+        assert!(!is_loopback_reachable_bind("192.0.2.10"));
+        assert!(!is_loopback_reachable_bind("2001:db8::1"));
     }
 
     #[test]

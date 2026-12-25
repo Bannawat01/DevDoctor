@@ -230,6 +230,37 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn occupied_ipv6_port_reports_current_process_owner() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        match lookup_tcp_owners(port) {
+            OwnershipResult::Owners(owners) => assert!(
+                owners.iter().any(|owner| owner.pid == std::process::id()),
+                "expected current process owner for IPv6 port {port}, got {owners:?}"
+            ),
+            other => panic!("IPv6 ownership lookup unavailable on supported platform: {other:?}"),
+        }
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join("compose.yml"),
+            format!("services:\n  app:\n    ports:\n      - \"{port}:80\"\n"),
+        )
+        .unwrap();
+        let report = diagnose_ports(d.path());
+        let expected_owner = format!("owner_pid={}", std::process::id());
+        assert!(report.findings.iter().any(|f| {
+            f.code == "PORT-CONFLICT-001"
+                && f.evidence
+                    .iter()
+                    .any(|item| item.starts_with(&expected_owner))
+        }));
+        drop(listener);
+    }
+
     #[cfg(not(any(windows, target_os = "linux")))]
     #[test]
     fn unsupported_platform_ownership_is_explicit() {
