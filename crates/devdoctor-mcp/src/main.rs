@@ -1,5 +1,5 @@
 use anyhow::Result;
-use devdoctor_core::{diagnose, diagnose_environment, diagnose_ports, explain};
+use devdoctor_core::{diagnose, diagnose_environment, diagnose_ports, diagnose_toolchain, explain};
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -31,7 +31,7 @@ impl DevDoctor {
     }
     #[tool(description = "Inspect Rust and Node toolchain diagnostics for a local project.")]
     async fn check_toolchain(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
-        report_blocking(args.path, diagnose).await
+        report_blocking(args.path, diagnose_toolchain).await
     }
     #[tool(description = "Inspect declared environment configuration without revealing values.")]
     async fn check_environment(&self, Parameters(args): Parameters<PathArgs>) -> CallToolResult {
@@ -42,11 +42,17 @@ impl DevDoctor {
         report_blocking(args.path, diagnose_ports).await
     }
     #[tool(description = "Explain a stable DevDoctor finding code.")]
-    fn explain_finding(&self, Parameters(args): Parameters<ExplainArgs>) -> String {
-        explain(&args.code).map_or_else(
-            || "Unknown finding code".to_string(),
-            |(title, action)| format!("{}: {title}\n{action}", args.code),
-        )
+    fn explain_finding(&self, Parameters(args): Parameters<ExplainArgs>) -> CallToolResult {
+        match explain(&args.code) {
+            Some((title, action)) => CallToolResult::success(vec![ContentBlock::text(format!(
+                "{}: {title}\n{action}",
+                args.code
+            ))]),
+            None => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Unknown finding code: {}",
+                args.code
+            ))]),
+        }
     }
 }
 #[tool_handler]
@@ -324,21 +330,44 @@ mod tests {
             )
             .await?;
         assert_eq!(result.is_error, Some(false));
+        let toolchain_report = report_json(result);
         assert!(
-            report_json(result)
+            toolchain_report
                 .findings
                 .iter()
                 .any(|finding| finding.code.starts_with("RUST-TOOLCHAIN-"))
         );
+        assert!(
+            !toolchain_report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "ENV-MISSING-001")
+        );
+
+        for code in [
+            "RUST-TOOLCHAIN-OK",
+            "RUST-LINKER-001",
+            "NODE-TOOLCHAIN-001",
+            "POSTGRES-CONNECT-001",
+        ] {
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("explain_finding")
+                        .with_arguments(arguments(serde_json::json!({"code": code}))),
+                )
+                .await?;
+            assert_eq!(result.is_error, Some(false), "expected success for {code}");
+            assert!(text(&result).starts_with(code));
+        }
 
         let result = client
             .call_tool(
                 CallToolRequestParams::new("explain_finding")
-                    .with_arguments(arguments(serde_json::json!({"code": "RUST-TOOLCHAIN-OK"}))),
+                    .with_arguments(arguments(serde_json::json!({"code": "UNKNOWN-CODE-999"}))),
             )
             .await?;
-        assert_eq!(result.is_error, Some(false));
-        assert!(text(&result).contains("Rust compiler available"));
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).contains("UNKNOWN-CODE-999"));
 
         client.cancel().await?;
         server.await??;
