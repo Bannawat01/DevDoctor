@@ -164,10 +164,10 @@ contain credentials.
 | Linux x86_64 | Experimental CI coverage |
 | macOS | Not implemented as a supported target |
 
-Port ownership is currently IPv4-only: Windows uses `GetExtendedTcpTable(AF_INET)`
-and Linux reads `/proc/net/tcp`. An occupied IPv6 listener may therefore have no
-owner evidence. Full executable paths are never included in CLI or MCP findings;
-only `executable_path_available` is exposed.
+Port conflict detection and process ownership cover both IPv4 and IPv6 on
+Windows (`GetExtendedTcpTable` with `AF_INET`/`AF_INET6`) and Linux
+(`/proc/net/tcp` and `/proc/net/tcp6`). Full executable paths are never
+included in CLI or MCP findings; only `executable_path_available` is exposed.
 
 The minimal Zed extension wrapper is optional compatibility packaging. The MCP
 Registry and local stdio server are the primary integration path.
