@@ -16,8 +16,10 @@ pub use redact::{redact_text, redacted_env};
 use checks::{
     docker::{docker_compose_active_ports, docker_findings},
     env::environment_findings,
+    go::go_findings,
     node::node_domain_findings,
     ports::port_findings,
+    python::python_findings,
     rust::rust_findings,
 };
 use probe::{Probe, SystemProbe};
@@ -27,6 +29,8 @@ pub(crate) fn diagnose_with_probe(path: &Path, probe: &dyn Probe) -> Report {
     let project = detect_project(path);
     let mut findings = rust_findings(&project, probe);
     findings.extend(node_domain_findings(path, &project, probe));
+    findings.extend(go_findings(&project, probe));
+    findings.extend(python_findings(path, &project, probe));
     let (docker_items, active_compose_ports) = docker_findings(path, &project, probe);
     findings.extend(docker_items);
     findings.extend(port_findings(
@@ -38,6 +42,13 @@ pub(crate) fn diagnose_with_probe(path: &Path, probe: &dyn Probe) -> Report {
     Report { project, findings }
 }
 
+/// Run all read-only diagnostics for a local project directory.
+///
+/// ```
+/// let dir = tempfile::tempdir().unwrap();
+/// let report = devdoctor_core::diagnose(dir.path());
+/// assert!(report.findings.is_empty());
+/// ```
 pub fn diagnose(path: &Path) -> Report {
     diagnose_with_probe(path, &SystemProbe)
 }
@@ -56,11 +67,27 @@ pub fn diagnose_node(path: &Path) -> Report {
     Report { project, findings }
 }
 
-/// Run only Rust and Node toolchain diagnostics without Docker, port, or environment checks.
+/// Run only Go toolchain diagnostics.
+pub fn diagnose_go(path: &Path) -> Report {
+    let project = detect_project(path);
+    let findings = go_findings(&project, &SystemProbe);
+    Report { project, findings }
+}
+
+/// Run only Python interpreter and virtual environment diagnostics.
+pub fn diagnose_python(path: &Path) -> Report {
+    let project = detect_project(path);
+    let findings = python_findings(path, &project, &SystemProbe);
+    Report { project, findings }
+}
+
+/// Run only toolchain diagnostics (Rust, Node, Go, Python) without Docker, port, or environment checks.
 pub fn diagnose_toolchain(path: &Path) -> Report {
     let project = detect_project(path);
     let mut findings = rust_findings(&project, &SystemProbe);
     findings.extend(node_domain_findings(path, &project, &SystemProbe));
+    findings.extend(go_findings(&project, &SystemProbe));
+    findings.extend(python_findings(path, &project, &SystemProbe));
     Report { project, findings }
 }
 
@@ -71,7 +98,14 @@ pub fn diagnose_docker(path: &Path) -> Report {
     Report { project, findings }
 }
 
-/// Run only diagnostics whose findings describe environment configuration or its database endpoint.
+/// Run only diagnostics whose findings describe environment configuration or local database/cache endpoints.
+///
+/// ```
+/// let dir = tempfile::tempdir().unwrap();
+/// std::fs::write(dir.path().join(".env.example"), "API_KEY=\n").unwrap();
+/// let report = devdoctor_core::diagnose_environment(dir.path());
+/// assert_eq!(report.findings[0].code, "ENV-MISSING-001");
+/// ```
 pub fn diagnose_environment(path: &Path) -> Report {
     let project = detect_project(path);
     let findings = environment_findings(path, &project, &SystemProbe);
