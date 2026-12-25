@@ -59,6 +59,8 @@ for encoded_path in tracked_files:
     relative_path = encoded_path.decode("utf-8")
     if "target" in PurePosixPath(relative_path).parts:
         raise SystemExit(f"generated target artifact is tracked: {relative_path}")
+    if relative_path.endswith(".wasm"):
+        raise SystemExit(f"generated wasm artifact is tracked: {relative_path}")
     contents = (ROOT / relative_path).read_bytes()
     for pattern in local_path_patterns:
         if pattern.search(contents):
