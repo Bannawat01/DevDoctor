@@ -1,9 +1,26 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use devdoctor_core::{
-    Report, Severity, diagnose, diagnose_docker, diagnose_environment, diagnose_node,
+    FindingCode, Report, Severity, diagnose, diagnose_docker, diagnose_environment, diagnose_node,
     diagnose_ports, diagnose_rust, explain,
 };
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum MinSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl MinSeverity {
+    fn matches(self, severity: &Severity) -> bool {
+        match self {
+            Self::Info => true,
+            Self::Warning => matches!(severity, Severity::Warning | Severity::Error),
+            Self::Error => matches!(severity, Severity::Error),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -23,6 +40,8 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[arg(long, value_enum, default_value_t = MinSeverity::Info)]
+        min_severity: MinSeverity,
     },
     Check {
         area: String,
@@ -30,9 +49,15 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[arg(long, value_enum, default_value_t = MinSeverity::Info)]
+        min_severity: MinSeverity,
     },
     Explain {
-        code: String,
+        code: Option<String>,
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -51,9 +76,19 @@ fn resolve_directory(path: Option<PathBuf>) -> Result<PathBuf, i32> {
     Ok(dir)
 }
 
-fn render_report_and_exit_code(report: &Report, json: bool) -> i32 {
+fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSeverity) -> i32 {
+    let filtered = Report {
+        project: report.project.clone(),
+        findings: report
+            .findings
+            .iter()
+            .filter(|f| min_severity.matches(&f.severity))
+            .cloned()
+            .collect(),
+    };
+
     if json {
-        match serde_json::to_string_pretty(report) {
+        match serde_json::to_string_pretty(&filtered) {
             Ok(serialized) => println!("{serialized}"),
             Err(_) => {
                 eprintln!("Failed to serialize diagnostic report");
@@ -63,20 +98,20 @@ fn render_report_and_exit_code(report: &Report, json: bool) -> i32 {
     } else {
         println!(
             "DevDoctor\nProject: {}\nStack: {}",
-            report.project.name,
-            if report.project.stack.is_empty() {
+            filtered.project.name,
+            if filtered.project.stack.is_empty() {
                 "unknown".into()
             } else {
-                report.project.stack.join(" + ")
+                filtered.project.stack.join(" + ")
             }
         );
 
-        let actionable: Vec<_> = report
+        let actionable: Vec<_> = filtered
             .findings
             .iter()
             .filter(|f| matches!(f.severity, Severity::Error | Severity::Warning))
             .collect();
-        let informational: Vec<_> = report
+        let informational: Vec<_> = filtered
             .findings
             .iter()
             .filter(|f| matches!(f.severity, Severity::Info))
@@ -119,7 +154,7 @@ fn render_report_and_exit_code(report: &Report, json: bool) -> i32 {
         }
     }
 
-    if report
+    if filtered
         .findings
         .iter()
         .any(|f| matches!(f.severity, Severity::Error | Severity::Warning))
@@ -130,17 +165,89 @@ fn render_report_and_exit_code(report: &Report, json: bool) -> i32 {
     }
 }
 
+fn handle_explain(code: Option<String>, list: bool, json: bool) -> i32 {
+    if list {
+        if json {
+            let entries: Vec<_> = FindingCode::ALL
+                .iter()
+                .map(|item| {
+                    let (title, recommendation) = item.explanation();
+                    serde_json::json!({
+                        "code": item.as_str(),
+                        "title": title,
+                        "recommendation": recommendation,
+                    })
+                })
+                .collect();
+            match serde_json::to_string_pretty(&entries) {
+                Ok(serialized) => println!("{serialized}"),
+                Err(_) => {
+                    eprintln!("Failed to serialize finding catalog");
+                    return 2;
+                }
+            }
+        } else {
+            for item in FindingCode::ALL {
+                let (title, _) = item.explanation();
+                println!("{}: {title}", item.as_str());
+            }
+        }
+        return 0;
+    }
+
+    let Some(code) = code else {
+        eprintln!("Missing finding code. Pass a code or use --list.");
+        return 2;
+    };
+
+    match explain(&code) {
+        Some((title, recommendation)) => {
+            if json {
+                let entry = serde_json::json!({
+                    "code": code,
+                    "title": title,
+                    "recommendation": recommendation,
+                });
+                match serde_json::to_string_pretty(&entry) {
+                    Ok(serialized) => println!("{serialized}"),
+                    Err(_) => {
+                        eprintln!("Failed to serialize finding explanation");
+                        return 2;
+                    }
+                }
+            } else {
+                println!("{code}: {title}\n{recommendation}");
+            }
+            0
+        }
+        None => {
+            eprintln!("Unknown finding code: {code}");
+            2
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command.unwrap_or(Command::Doctor {
         path: None,
         json: false,
+        min_severity: MinSeverity::Info,
     }) {
-        Command::Doctor { path, json } => match resolve_directory(path) {
-            Ok(dir) => render_report_and_exit_code(&diagnose(&dir), json),
+        Command::Doctor {
+            path,
+            json,
+            min_severity,
+        } => match resolve_directory(path) {
+            Ok(dir) => render_report_and_exit_code(&diagnose(&dir), json, min_severity),
             Err(code) => code,
         },
-        Command::Check { area, path, json } => {
+        Command::Check {
+            area,
+            path,
+            json,
+            min_severity,
+        } => {
             let diagnostics: fn(&std::path::Path) -> Report = match area
                 .to_ascii_lowercase()
                 .as_str()
@@ -158,20 +265,11 @@ fn main() {
                 }
             };
             match resolve_directory(path) {
-                Ok(dir) => render_report_and_exit_code(&diagnostics(&dir), json),
+                Ok(dir) => render_report_and_exit_code(&diagnostics(&dir), json, min_severity),
                 Err(code) => code,
             }
         }
-        Command::Explain { code } => match explain(&code) {
-            Some((t, e)) => {
-                println!("{code}: {t}\n{e}");
-                0
-            }
-            None => {
-                eprintln!("Unknown finding code: {code}");
-                2
-            }
-        },
+        Command::Explain { code, list, json } => handle_explain(code, list, json),
     };
     std::process::exit(result)
 }

@@ -220,3 +220,69 @@ fn explain_handles_known_and_unknown_codes() {
             .contains("Unknown finding code")
     );
 }
+
+#[test]
+fn explain_list_and_missing_argument_contracts() {
+    let list = devdoctor(&["explain", "--list"]);
+    assert_eq!(list.status.code(), Some(0));
+    let stdout = String::from_utf8(list.stdout).unwrap();
+    for code in ["RUST-TOOLCHAIN-OK", "ENV-VAR-001", "ENV-PLACEHOLDER-001"] {
+        assert!(stdout.contains(code), "missing {code} in --list output");
+    }
+
+    let list_json = devdoctor(&["explain", "--list", "--json"]);
+    assert_eq!(list_json.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&list_json.stdout).unwrap();
+    let entries = parsed.as_array().expect("expected JSON array");
+    assert!(entries.len() >= 19);
+    for entry in entries {
+        assert!(entry["code"].is_string());
+        assert!(entry["title"].is_string());
+        assert!(entry["recommendation"].is_string());
+    }
+
+    let missing = devdoctor(&["explain"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(
+        String::from_utf8(missing.stderr)
+            .unwrap()
+            .contains("Missing finding code")
+    );
+}
+
+#[test]
+fn min_severity_filters_findings_and_exit_codes() {
+    let rust_dir = tempfile::tempdir().unwrap();
+    fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+    let rust_out = devdoctor(&[
+        "doctor",
+        "--path",
+        rust_dir.path().to_str().unwrap(),
+        "--min-severity",
+        "warning",
+        "--json",
+    ]);
+    let parsed: serde_json::Value = serde_json::from_slice(&rust_out.stdout).unwrap();
+    assert!(
+        !parsed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "RUST-TOOLCHAIN-OK")
+    );
+
+    let env_dir = tempfile::tempdir().unwrap();
+    fs::write(env_dir.path().join(".env.example"), "API_KEY=\n").unwrap();
+    let env_out = devdoctor(&[
+        "check",
+        "env",
+        "--path",
+        env_dir.path().to_str().unwrap(),
+        "--min-severity",
+        "error",
+        "--json",
+    ]);
+    assert_eq!(env_out.status.code(), Some(0));
+    let env_parsed: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    assert!(env_parsed["findings"].as_array().unwrap().is_empty());
+}
