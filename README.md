@@ -178,7 +178,7 @@ Registry and local stdio server are the primary integration path.
 - No automatic dependency installation or repository script execution.
 - No telemetry, hosted database, paid API, or cloud upload.
 - Connection-string credentials and common secret query parameters are redacted.
-- Subprocesses have a three-second timeout and capture at most 16 KiB of stdout.
+- Subprocesses run under a shared three-second deadline (terminating the process tree on timeout) with stdin disabled, capturing at most 16 KiB of stdout by default and 1 MiB for `docker compose ps --format json`.
 - PostgreSQL TCP checks use only loopback addresses; remote `DATABASE_URL` hosts are skipped without DNS lookup.
 - Docker daemon and Compose service inspection is skipped for non-local Docker contexts.
 

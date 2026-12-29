@@ -1,5 +1,6 @@
 use crate::{
     catalog::FindingCode,
+    checks::docker::ComposePortState,
     model::{Confidence, Finding, FindingSpec, Severity},
     port_ownership::OwnershipResult,
     probe::Probe,
@@ -19,18 +20,33 @@ pub(crate) fn conflicting_compose_ports(
 
 pub(crate) fn port_findings(
     configured_ports: &[u16],
-    active_compose_ports: &[u16],
+    compose_ports: &ComposePortState,
     probe: &dyn Probe,
 ) -> Vec<Finding> {
-    conflicting_compose_ports(configured_ports, active_compose_ports, |port| {
+    conflicting_compose_ports(configured_ports, &compose_ports.active_ports, |port| {
         probe.tcp_busy(port)
     })
     .into_iter()
-    .map(|port| port_finding_with_ownership(port, probe.tcp_owners(port)))
+    .map(|port| {
+        port_finding_with_ownership_and_compose_state(
+            port,
+            probe.tcp_owners(port),
+            compose_ports.incomplete,
+        )
+    })
     .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn port_finding_with_ownership(port: u16, ownership: OwnershipResult) -> Finding {
+    port_finding_with_ownership_and_compose_state(port, ownership, false)
+}
+
+pub(crate) fn port_finding_with_ownership_and_compose_state(
+    port: u16,
+    ownership: OwnershipResult,
+    compose_incomplete: bool,
+) -> Finding {
     let mut evidence = vec![format!("port={port}")];
     match ownership {
         OwnershipResult::Owners(owners) if owners.is_empty() => {
@@ -50,6 +66,12 @@ pub(crate) fn port_finding_with_ownership(port: u16, ownership: OwnershipResult)
         OwnershipResult::Unsupported => evidence.push("owner=unsupported_platform".into()),
         OwnershipResult::Unavailable => evidence.push("owner=unavailable".into()),
     }
+    let confidence = if compose_incomplete {
+        evidence.push("compose_state=incomplete".into());
+        Confidence::Suspected
+    } else {
+        Confidence::Confirmed
+    };
     Finding::new(FindingSpec {
         code: FindingCode::PortConflict,
         severity: Severity::Error,
@@ -57,7 +79,7 @@ pub(crate) fn port_finding_with_ownership(port: u16, ownership: OwnershipResult)
         component: "Ports",
         explanation: &format!("TCP port {port} accepts a local connection."),
         evidence,
-        confidence: Confidence::Confirmed,
+        confidence,
         recommendation: "Stop the conflicting service or change the Compose host port.",
     })
 }
@@ -134,7 +156,14 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let findings = port_findings(&[8080, 9090], &[9090], &probe);
+        let findings = port_findings(
+            &[8080, 9090],
+            &ComposePortState {
+                active_ports: vec![9090],
+                incomplete: false,
+            },
+            &probe,
+        );
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "PORT-CONFLICT-001");
         assert!(findings[0].evidence.iter().any(|e| e == "port=8080"));

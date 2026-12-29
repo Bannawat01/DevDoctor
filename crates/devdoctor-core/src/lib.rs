@@ -112,12 +112,16 @@ pub fn diagnose_environment(path: &Path) -> Report {
     Report { project, findings }
 }
 
+pub(crate) fn diagnose_ports_with_probe(path: &Path, probe: &dyn Probe) -> Report {
+    let project = detect_project(path);
+    let compose_ports = docker_compose_active_ports(path, probe);
+    let findings = port_findings(&project.compose_ports, &compose_ports, probe);
+    Report { project, findings }
+}
+
 /// Run only diagnostics whose findings describe configured host ports.
 pub fn diagnose_ports(path: &Path) -> Report {
-    let project = detect_project(path);
-    let active_compose_ports = docker_compose_active_ports(path, &SystemProbe);
-    let findings = port_findings(&project.compose_ports, &active_compose_ports, &SystemProbe);
-    Report { project, findings }
+    diagnose_ports_with_probe(path, &SystemProbe)
 }
 
 #[cfg(test)]
@@ -293,6 +297,110 @@ mod tests {
                     .any(|item| item.starts_with(&expected_owner))
         }));
         drop(listener);
+    }
+
+    #[test]
+    fn incomplete_compose_output_marks_port_conflicts_suspected_across_doctor_and_ports() {
+        use probe::CommandOutcome;
+
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join("compose.yml"),
+            "services:\n  db:\n    ports:\n      - \"15432:5432\"\n  api:\n    ports:\n      - \"18080:8080\"\n",
+        )
+        .unwrap();
+
+        let make_probe = |outcome: CommandOutcome| {
+            let mut probe = MockProbe::default()
+                .with_output("docker", &["--version"], Some("Docker 27.0.0"))
+                .with_output(
+                    "docker",
+                    &["info", "--format", "{{.ServerVersion}}"],
+                    Some("27.0.0"),
+                )
+                .with_outcome(
+                    "docker",
+                    &["compose", "ps", "--all", "--format", "json"],
+                    outcome,
+                );
+            probe
+                .env_vars
+                .insert("DOCKER_HOST".into(), "unix:///var/run/docker.sock".into());
+            probe.busy_ports = vec![15432, 18080];
+            probe
+        };
+
+        // TimedOut: both busy ports are suspected with compose_state=incomplete.
+        let timed_out_probe = make_probe(CommandOutcome::TimedOut);
+        for report in [
+            diagnose_with_probe(d.path(), &timed_out_probe),
+            diagnose_ports_with_probe(d.path(), &timed_out_probe),
+        ] {
+            let conflicts: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.code == "PORT-CONFLICT-001")
+                .collect();
+            assert_eq!(conflicts.len(), 2);
+            for conflict in conflicts {
+                assert_eq!(conflict.severity, Severity::Error);
+                assert_eq!(conflict.confidence, Confidence::Suspected);
+                assert!(
+                    conflict
+                        .evidence
+                        .iter()
+                        .any(|e| e == "compose_state=incomplete")
+                );
+            }
+        }
+
+        // Truncated: complete line keeps 15432 active; missing 18080 is suspected + incomplete.
+        let truncated_output = r#"{"Service":"db","State":"running","Health":"healthy","Publishers":[{"URL":"0.0.0.0","PublishedPort":15432,"Protocol":"tcp"}]}"#;
+        let truncated_probe = make_probe(CommandOutcome::Truncated(truncated_output.into()));
+        for report in [
+            diagnose_with_probe(d.path(), &truncated_probe),
+            diagnose_ports_with_probe(d.path(), &truncated_probe),
+        ] {
+            let conflicts: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.code == "PORT-CONFLICT-001")
+                .collect();
+            assert_eq!(conflicts.len(), 1);
+            assert!(conflicts[0].evidence.iter().any(|e| e == "port=18080"));
+            assert_eq!(conflicts[0].severity, Severity::Error);
+            assert_eq!(conflicts[0].confidence, Confidence::Suspected);
+            assert!(
+                conflicts[0]
+                    .evidence
+                    .iter()
+                    .any(|e| e == "compose_state=incomplete")
+            );
+        }
+
+        // Failed: preserves existing confirmed behavior without compose_state=incomplete.
+        let failed_probe = make_probe(CommandOutcome::Failed);
+        for report in [
+            diagnose_with_probe(d.path(), &failed_probe),
+            diagnose_ports_with_probe(d.path(), &failed_probe),
+        ] {
+            let conflicts: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.code == "PORT-CONFLICT-001")
+                .collect();
+            assert_eq!(conflicts.len(), 2);
+            for conflict in conflicts {
+                assert_eq!(conflict.severity, Severity::Error);
+                assert_eq!(conflict.confidence, Confidence::Confirmed);
+                assert!(
+                    !conflict
+                        .evidence
+                        .iter()
+                        .any(|e| e == "compose_state=incomplete")
+                );
+            }
+        }
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
