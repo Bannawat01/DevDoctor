@@ -16,7 +16,11 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_OUTPUT_LIMIT: usize = 16 * 1024;
 
 pub(crate) trait Probe {
+    /// Run a command and redact secret-looking values from its output.
     fn run(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String>;
+    /// Run a command whose output must be parsed before redaction, such as JSON.
+    /// Callers must never report this output directly and must redact any field they expose.
+    fn run_unredacted(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String>;
     fn env_var(&self, key: &str) -> Option<String>;
     fn env_path_entries(&self) -> Vec<String>;
     fn tcp_busy(&self, port: u16) -> bool;
@@ -28,11 +32,19 @@ pub(crate) struct SystemProbe;
 
 impl Probe for SystemProbe {
     fn run(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .current_dir(dir.unwrap_or_else(|| Path::new(".")));
-        run_command(&mut command, COMMAND_TIMEOUT, COMMAND_OUTPUT_LIMIT)
+        run_command(
+            &mut system_command(program, args, dir),
+            COMMAND_TIMEOUT,
+            COMMAND_OUTPUT_LIMIT,
+        )
+    }
+
+    fn run_unredacted(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
+        run_command_unredacted(
+            &mut system_command(program, args, dir),
+            COMMAND_TIMEOUT,
+            COMMAND_OUTPUT_LIMIT,
+        )
     }
 
     fn env_var(&self, key: &str) -> Option<String> {
@@ -62,7 +74,29 @@ impl Probe for SystemProbe {
     }
 }
 
+fn system_command(program: &str, args: &[&str], dir: Option<&Path>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir.unwrap_or_else(|| Path::new(".")));
+    command
+}
+
 pub(crate) fn run_command(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Option<String> {
+    let output = redact_text(&run_command_unredacted(command, timeout, output_limit)?);
+    let end = output
+        .char_indices()
+        .take_while(|(index, character)| index + character.len_utf8() <= output_limit)
+        .last()
+        .map_or(0, |(index, character)| index + character.len_utf8());
+    Some(output[..end].to_string())
+}
+
+fn run_command_unredacted(
     command: &mut Command,
     timeout: Duration,
     output_limit: usize,
@@ -103,13 +137,7 @@ pub(crate) fn run_command(
     if timed_out || !status.is_some_and(|status| status.success()) {
         return None;
     }
-    let output = redact_text(String::from_utf8_lossy(&output).trim());
-    let end = output
-        .char_indices()
-        .take_while(|(index, character)| index + character.len_utf8() <= output_limit)
-        .last()
-        .map_or(0, |(index, character)| index + character.len_utf8());
-    Some(output[..end].to_string())
+    Some(String::from_utf8_lossy(&output).trim().to_string())
 }
 
 #[cfg(test)]
@@ -171,6 +199,10 @@ impl Probe for MockProbe {
         self.outputs.get(&key).cloned().flatten()
     }
 
+    fn run_unredacted(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
+        self.run(program, args, dir)
+    }
+
     fn env_var(&self, key: &str) -> Option<String> {
         self.env_vars.get(key).cloned()
     }
@@ -195,8 +227,91 @@ impl Probe for MockProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        checks::{
+            docker::{docker_compose_active_ports, docker_findings},
+            ports::port_findings,
+        },
+        model::Project,
+    };
     use std::fs;
     use tempfile::tempdir;
+
+    const COMPOSE_PS_WITH_SECRETS: &str = concat!(
+        r#"{"Service":"cache","State":"running","Health":"","Command":"\"redis-server --requirepass=FAKEcmd\"","Labels":"app.token=FAKElabel","Publishers":[{"URL":"0.0.0.0","PublishedPort":18099,"Protocol":"tcp"}]}"#,
+        "\n",
+        r#"{"Service":"api","State":"running","Health":"unhealthy","Command":"\"serve --auth-token=FAKEcmd\"","Labels":"app.token=FAKElabel","Publishers":null}"#,
+    );
+
+    /// Runs a real subprocess for every command so output crosses `run_command`.
+    struct ComposeFixtureProbe;
+
+    impl Probe for ComposeFixtureProbe {
+        fn run(&self, _program: &str, _args: &[&str], _dir: Option<&Path>) -> Option<String> {
+            run_command(
+                &mut fixture_command("compose"),
+                COMMAND_TIMEOUT,
+                COMMAND_OUTPUT_LIMIT,
+            )
+        }
+
+        fn run_unredacted(
+            &self,
+            _program: &str,
+            _args: &[&str],
+            _dir: Option<&Path>,
+        ) -> Option<String> {
+            run_command_unredacted(
+                &mut fixture_command("compose"),
+                COMMAND_TIMEOUT,
+                COMMAND_OUTPUT_LIMIT,
+            )
+        }
+
+        fn env_var(&self, key: &str) -> Option<String> {
+            (key == "DOCKER_HOST").then(|| "unix:///var/run/docker.sock".into())
+        }
+
+        fn env_path_entries(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn tcp_busy(&self, _port: u16) -> bool {
+            true
+        }
+
+        fn tcp_connect(&self, _addr: SocketAddr) -> bool {
+            false
+        }
+
+        fn tcp_owners(&self, _port: u16) -> OwnershipResult {
+            OwnershipResult::Owners(Vec::new())
+        }
+    }
+
+    #[test]
+    fn compose_json_with_secret_arguments_keeps_ports_without_leaking_values() {
+        let project = Project {
+            stack: vec!["Docker".into()],
+            compose_ports: vec![18099],
+            ..Default::default()
+        };
+        let path = Path::new(".");
+
+        let (findings, ports) = docker_findings(path, &project, &ComposeFixtureProbe);
+        assert_eq!(ports, [18099]);
+        assert_eq!(
+            docker_compose_active_ports(path, &ComposeFixtureProbe),
+            [18099]
+        );
+        assert!(port_findings(&project.compose_ports, &ports, &ComposeFixtureProbe).is_empty());
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "DOCKER-SERVICE-001");
+        assert!(findings[0].evidence.contains(&"service=api".to_string()));
+        let serialized = serde_json::to_string(&findings).unwrap();
+        assert!(!serialized.contains("FAKE"), "leaked: {serialized}");
+    }
 
     #[test]
     fn subprocess_fixture_child() {
@@ -213,6 +328,7 @@ mod tests {
                 }
                 thread::sleep(Duration::from_secs(10));
             }
+            Ok("compose") => println!("\n{COMPOSE_PS_WITH_SECRETS}"),
             _ => {}
         }
     }
