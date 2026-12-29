@@ -11,27 +11,23 @@ use std::{collections::BTreeMap, env, fs, path::Path};
 /// ```
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
-    let keys = [
-        "password", "api_key", "apikey", "secret", "token", "auth", "pass",
-    ];
-    let delimiters = ['?', '&', ';', ',', ' ', '\r', '\n', '"', '\''];
+    let delimiters = ['?', '&', ';', ',', ' ', '\t', '\r', '\n', '"', '\''];
     let mut pos = 0;
     while pos < out.len() {
-        let lower = out[pos..].to_ascii_lowercase();
-        let next = keys
-            .iter()
-            .filter_map(|key| lower.find(&format!("{key}=")).map(|at| (at, *key)))
-            .filter(|(at, _)| {
-                *at == 0
-                    || out
-                        .as_bytes()
-                        .get(pos + at - 1)
-                        .is_some_and(|byte| delimiters.contains(&char::from(*byte)))
-            })
-            .min_by_key(|(at, _)| *at);
-        let Some((offset, key)) = next else { break };
-        let key_start = pos + offset;
-        let mut value_start = key_start + key.len() + 1;
+        let Some(rel_eq) = out[pos..].find('=') else {
+            break;
+        };
+        let eq_idx = pos + rel_eq;
+        let key_start = out[..eq_idx]
+            .bytes()
+            .rposition(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+            .map_or(0, |index| index + 1);
+        let key = &out[key_start..eq_idx];
+        if !is_sensitive_key(&key.to_ascii_lowercase()) {
+            pos = eq_idx + 1;
+            continue;
+        }
+        let mut value_start = eq_idx + 1;
         let quote = out[value_start..]
             .chars()
             .next()
@@ -49,26 +45,150 @@ pub fn redact_text(input: &str) -> String {
                 .map_or(out.len(), |end| value_start + end)
         };
         out.replace_range(value_start..end, "<redacted>");
-        pos = value_start + "<redacted>".len();
+        pos = (value_start + "<redacted>".len() + usize::from(quote.is_some())).min(out.len());
     }
     out
+}
+
+fn is_sensitive_key(key_lower: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "auth",
+    ];
+    SUFFIXES.iter().any(|suffix| key_lower.ends_with(suffix))
+        || (key_lower.ends_with("pass") && !key_lower.ends_with("bypass"))
 }
 
 pub(crate) fn redact_url(url: &str) -> String {
     let mut redacted = url.to_string();
     if let Some(scheme_end) = redacted.find("://") {
         let authority_start = scheme_end + 3;
-        let authority_end = redacted[authority_start..]
-            .find(['/', '?', '#'])
-            .map_or(redacted.len(), |end| authority_start + end);
-        if let Some(at) = redacted[authority_start..authority_end]
-            .rfind('@')
-            .map(|at| authority_start + at)
-        {
-            redacted.replace_range(authority_start..at, "<redacted>");
+        if let Some(replacement) = redact_url_rest(&redacted[authority_start..]) {
+            redacted.replace_range(authority_start.., &replacement);
         }
     }
     redact_text(&redacted)
+}
+
+fn redact_url_rest(rest: &str) -> Option<String> {
+    if !rest.contains('@') {
+        return None;
+    }
+    let first_delim = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let prefix = &rest[..first_delim];
+    let tail = &rest[first_delim..];
+    if !prefix.contains('@') && is_valid_hostport(prefix) && is_query_only_at(tail) {
+        return None;
+    }
+    if let Some(at) = prefix.rfind('@')
+        && is_valid_hostport(&prefix[at + 1..])
+        && (!tail.contains('@') || is_query_only_at(tail))
+    {
+        return Some(format!("<redacted>@{}", &rest[at + 1..]));
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for (at, _) in rest.match_indices('@') {
+        let after = &rest[at + 1..];
+        let hp_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let hp = &after[..hp_end];
+        let after_tail = &after[hp_end..];
+        if is_valid_hostport(hp) && (!after_tail.contains('@') || is_query_only_at(after_tail)) {
+            if let Some((_, prev_tail)) = best
+                && prev_tail.contains('@')
+                && is_query_only_at(prev_tail)
+            {
+                break;
+            }
+            best = Some((at, after_tail));
+        }
+    }
+    if let Some((at, _)) = best {
+        Some(format!("<redacted>@{}", &rest[at + 1..]))
+    } else {
+        Some("<redacted>".to_string())
+    }
+}
+
+fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_hostport(s: &str) -> bool {
+    if let Some(after_bracket) = s.strip_prefix('[') {
+        let Some((addr, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return if tail.is_empty() {
+            true
+        } else {
+            tail.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit())
+                    && port.parse::<u16>().is_ok()
+            })
+        };
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        is_valid_host(host)
+            && !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
+    } else {
+        is_valid_host(s)
+    }
+}
+
+fn is_query_only_at(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let (before_frag, fragment) = match tail.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (tail, None),
+    };
+    if fragment.is_some_and(|frag| frag.contains('@')) {
+        return false;
+    }
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+    if path.contains('@') {
+        return false;
+    }
+    let Some(query) = query else {
+        return true;
+    };
+    query.split('&').all(|param| {
+        if !param.contains('@') {
+            return true;
+        }
+        let Some((key, val)) = param.split_once('=') else {
+            return false;
+        };
+        if key.is_empty() || key.contains('@') {
+            return false;
+        }
+        let Some((_, after_at)) = val.split_once('@') else {
+            return false;
+        };
+        !after_at.contains('/') && !after_at.contains(':')
+    })
 }
 
 pub(crate) fn sanitize_path(path: &str) -> String {
@@ -79,15 +199,31 @@ pub(crate) fn sanitize_path(path: &str) -> String {
 }
 
 pub(crate) fn sanitize_path_under(path: &str, home: &str) -> String {
-    let path_prefix = path.get(..home.len());
-    if path_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(home))
-        && path
-            .get(home.len()..)
-            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('\\'))
-    {
-        format!("~{}", &path[home.len()..])
-    } else if path.eq_ignore_ascii_case(home) {
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return path.into();
+    }
+    let Some(prefix) = path.get(..home.len()) else {
+        return path.into();
+    };
+    let matches = prefix.bytes().zip(home.bytes()).all(|(left, right)| {
+        let norm = |byte: u8| {
+            if byte == b'\\' {
+                b'/'
+            } else {
+                byte.to_ascii_lowercase()
+            }
+        };
+        norm(left) == norm(right)
+    });
+    if !matches {
+        return path.into();
+    }
+    let tail = &path[home.len()..];
+    if tail.is_empty() {
         "~".into()
+    } else if tail.starts_with('/') || tail.starts_with('\\') {
+        format!("~{tail}")
     } else {
         path.into()
     }
@@ -143,15 +279,123 @@ mod tests {
     }
 
     #[test]
-    fn paths_under_the_user_home_are_shortened_in_reports() {
-        let home = ["C:", "Users", "Alice"].join("\\");
-        let project = format!("{home}\\repo");
-        let adjacent = format!("{home}2\\repo");
+    fn redacts_url_passwords_containing_delimiters_and_preserves_query_only_at() {
+        for raw in [
+            "postgres://user:FAKEpa#ss@127.0.0.1:1/db",
+            "postgres://user:FAKEpa/ss@127.0.0.1:1/db",
+            "postgres://user:FAKEpa?ss@127.0.0.1:1/db",
+        ] {
+            let redacted = redact_url(raw);
+            assert_eq!(
+                redacted, "postgres://<redacted>@127.0.0.1:1/db",
+                "raw={raw}"
+            );
+            for leaked in ["FAKEpa", "ss@", "FAKEpa#ss", "FAKEpa/ss", "FAKEpa?ss"] {
+                assert!(
+                    !redacted.contains(leaked),
+                    "leaked {leaked:?} in {redacted:?} for {raw:?}"
+                );
+            }
+            assert_eq!(
+                crate::project::parse_url_host_port(&redacted),
+                Some(("127.0.0.1".into(), 1))
+            );
+        }
+
         assert_eq!(
-            sanitize_path_under(&project, &home),
-            format!("~{}", &project[home.len()..])
+            redact_url("postgres://user:1234#ss@127.0.0.1:1/db"),
+            "postgres://<redacted>@127.0.0.1:1/db"
         );
-        assert_eq!(sanitize_path_under(&adjacent, &home), adjacent);
+        assert_eq!(
+            redact_url("postgres://user:FAKEp@a#ss@127.0.0.1:1/db"),
+            "postgres://<redacted>@127.0.0.1:1/db"
+        );
+
+        let with_query_at =
+            redact_url("postgres://user:FAKEpa#ss@127.0.0.1:1/db?email=alice@example.com");
+        assert_eq!(
+            with_query_at,
+            "postgres://<redacted>@127.0.0.1:1/db?email=alice@example.com"
+        );
+        assert_eq!(
+            crate::project::parse_url_host_port(&with_query_at),
+            Some(("127.0.0.1".into(), 1))
+        );
+
+        let query_only_ipv4 = "postgres://127.0.0.1:5432/db?email=alice@example.com";
+        assert_eq!(redact_url(query_only_ipv4), query_only_ipv4);
+        assert_eq!(
+            crate::project::parse_url_host_port(&redact_url(query_only_ipv4)),
+            Some(("127.0.0.1".into(), 5432))
+        );
+
+        let query_only_host = "postgres://localhost/db?email=alice@example.com&sslmode=require";
+        assert_eq!(redact_url(query_only_host), query_only_host);
+        assert_eq!(
+            crate::project::parse_url_host_port(&redact_url(query_only_host)),
+            Some(("localhost".into(), 5432))
+        );
+
+        let ipv6 = redact_url("postgres://user:FAKEpa#ss@[::1]:5432/db");
+        assert_eq!(ipv6, "postgres://<redacted>@[::1]:5432/db");
+        assert_eq!(
+            crate::project::parse_url_host_port(&ipv6),
+            Some(("::1".into(), 5432))
+        );
+
+        let ambiguous = redact_url("postgres://user:FAKEpa#ss@bad host/db");
+        assert_eq!(ambiguous, "postgres://<redacted>");
+        assert!(!ambiguous.contains("FAKEpa"));
+        assert!(!ambiguous.contains("ss@"));
+    }
+
+    #[test]
+    fn redacts_prefixed_secret_keys_without_redacting_benign_values() {
+        let redacted = redact_text("?access_token=FAKEtok&sslpassword=FAKEssl&sslmode=require");
+        assert_eq!(
+            redacted,
+            "?access_token=<redacted>&sslpassword=<redacted>&sslmode=require"
+        );
+        assert!(!redacted.contains("FAKEtok"));
+        assert!(!redacted.contains("FAKEssl"));
+        assert!(redacted.contains("sslmode=require"));
+
+        let benign = "sslmode=require&bypass=true&host=localhost";
+        assert_eq!(redact_text(benign), benign);
+
+        assert_eq!(
+            redact_text("ACCESS_TOKEN=\"FAKEtok\";DB_PASS=FAKEdb"),
+            "ACCESS_TOKEN=\"<redacted>\";DB_PASS=<redacted>"
+        );
+    }
+
+    #[test]
+    fn paths_under_the_user_home_are_shortened_in_reports() {
+        let home_bs = ["C:", "Users", "person"].join("\\");
+        let home_fs = ["C:", "Users", "person"].join("/");
+        let slash_project = format!("{home_fs}/repo");
+        let bs_project = format!("{home_bs}\\repo");
+        let adjacent_fs = format!("{home_fs}2/repo");
+        let adjacent_bs = format!("{home_bs}2\\repo");
+        let home_trailing = format!("{home_bs}\\");
+
+        assert_eq!(
+            sanitize_path_under(&bs_project, &home_bs),
+            format!("~{}", &bs_project[home_bs.len()..])
+        );
+        assert_eq!(sanitize_path_under(&slash_project, &home_bs), "~/repo");
+        assert_eq!(sanitize_path_under(&home_fs, &home_bs), "~");
+        assert_eq!(sanitize_path_under(&bs_project, &home_fs), "~\\repo");
+        assert_eq!(sanitize_path_under(&adjacent_fs, &home_bs), adjacent_fs);
+        assert_eq!(sanitize_path_under(&adjacent_bs, &home_bs), adjacent_bs);
+        assert_eq!(
+            sanitize_path_under(&slash_project, &home_trailing),
+            "~/repo"
+        );
+        assert_eq!(
+            sanitize_path_under(&adjacent_fs, &home_trailing),
+            adjacent_fs
+        );
     }
 
     #[test]

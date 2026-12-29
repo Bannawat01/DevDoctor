@@ -170,10 +170,13 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
 }
 
 fn docker_context_is_local(probe: &dyn Probe) -> bool {
-    let context_override = probe
+    let endpoint = if let Some(host) = probe.env_var("DOCKER_HOST").filter(|host| !host.is_empty())
+    {
+        Some(host)
+    } else if let Some(context) = probe
         .env_var("DOCKER_CONTEXT")
-        .filter(|context| !context.is_empty());
-    let endpoint = if let Some(context) = context_override {
+        .filter(|context| !context.is_empty())
+    {
         probe.run(
             "docker",
             &[
@@ -185,8 +188,6 @@ fn docker_context_is_local(probe: &dyn Probe) -> bool {
             ],
             None,
         )
-    } else if let Some(host) = probe.env_var("DOCKER_HOST").filter(|host| !host.is_empty()) {
-        Some(host)
     } else {
         let context = probe.run("docker", &["context", "show"], None);
         let Some(context) = context else {
@@ -309,5 +310,68 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "DOCKER-REMOTE-001");
         assert!(ports.is_empty());
+    }
+
+    #[test]
+    fn docker_host_takes_precedence_over_local_docker_context() {
+        let mut probe = MockProbe::default()
+            .with_output("docker", &["--version"], Some("Docker 27.0.0"))
+            .with_output(
+                "docker",
+                &[
+                    "context",
+                    "inspect",
+                    "--format",
+                    "{{.Endpoints.docker.Host}}",
+                    "default",
+                ],
+                Some("unix:///var/run/docker.sock"),
+            )
+            .with_output(
+                "docker",
+                &["info", "--format", "{{.ServerVersion}}"],
+                Some("27.0.0"),
+            )
+            .with_output(
+                "docker",
+                &["compose", "ps", "--all", "--format", "json"],
+                Some(""),
+            );
+        probe
+            .env_vars
+            .insert("DOCKER_CONTEXT".into(), "default".into());
+        probe
+            .env_vars
+            .insert("DOCKER_HOST".into(), "tcp://192.0.2.10:2375".into());
+        let project = Project {
+            stack: vec!["Docker".into()],
+            ..Default::default()
+        };
+
+        let (findings, ports) = docker_findings(Path::new("."), &project, &probe);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "DOCKER-REMOTE-001");
+        assert!(ports.is_empty());
+        assert!(
+            probe.calls.borrow().iter().all(|(prog, args)| {
+                !(prog == "docker"
+                    && args
+                        .first()
+                        .is_some_and(|arg| arg == "info" || arg == "compose"))
+            }),
+            "docker info / compose must not be called when DOCKER_HOST is remote: {:?}",
+            probe.calls.borrow()
+        );
+
+        probe.calls.borrow_mut().clear();
+        let active_ports = docker_compose_active_ports(Path::new("."), &probe);
+        assert!(active_ports.is_empty());
+        assert!(
+            probe.calls.borrow().iter().all(|(prog, args)| {
+                !(prog == "docker" && args.first().is_some_and(|arg| arg == "compose"))
+            }),
+            "docker compose must not be called when DOCKER_HOST is remote: {:?}",
+            probe.calls.borrow()
+        );
     }
 }
