@@ -84,12 +84,15 @@ fn redact_url_rest(rest: &str) -> Option<String> {
     let prefix = &rest[..first_delim];
     let tail = &rest[first_delim..];
     if !prefix.contains('@') && is_valid_hostport(prefix) && is_query_only_at(tail) {
-        return None;
+        return is_ambiguous_target(prefix, tail).then(|| "<redacted>".to_string());
     }
     if let Some(at) = prefix.rfind('@')
         && is_valid_hostport(&prefix[at + 1..])
         && (!tail.contains('@') || is_query_only_at(tail))
     {
+        if is_ambiguous_target(&prefix[at + 1..], tail) {
+            return Some("<redacted>".to_string());
+        }
         return Some(format!("<redacted>@{}", &rest[at + 1..]));
     }
     let mut best: Option<(usize, &str)> = None;
@@ -105,6 +108,9 @@ fn redact_url_rest(rest: &str) -> Option<String> {
             {
                 break;
             }
+            if is_ambiguous_target(hp, after_tail) {
+                return Some("<redacted>".to_string());
+            }
             best = Some((at, after_tail));
         }
     }
@@ -113,6 +119,18 @@ fn redact_url_rest(rest: &str) -> Option<String> {
     } else {
         Some("<redacted>".to_string())
     }
+}
+
+/// An `@` in the query may really end a password that contains `?`. Trust the parsed
+/// host only when a path follows it and it looks like a host rather than a user or password.
+fn is_ambiguous_target(hostport: &str, tail: &str) -> bool {
+    if !tail.contains('@') {
+        return false;
+    }
+    let host = hostport.split(':').next().unwrap_or_default();
+    let recognizable =
+        hostport.starts_with('[') || host.contains('.') || host.eq_ignore_ascii_case("localhost");
+    !(tail.starts_with('/') && recognizable)
 }
 
 fn is_valid_host(host: &str) -> bool {
@@ -347,6 +365,39 @@ mod tests {
         assert_eq!(ambiguous, "postgres://<redacted>");
         assert!(!ambiguous.contains("FAKEpa"));
         assert!(!ambiguous.contains("ss@"));
+    }
+
+    #[test]
+    fn ambiguous_query_at_signs_are_fully_redacted() {
+        for raw in [
+            "postgres://user:1234?a=FAKE@localhost",
+            "postgres://user:1234/x?a=FAKE@localhost",
+            "postgres://user:p@ss?x=FAKE@localhost",
+            "postgres://user:p@ss/x?y=FAKE@localhost",
+        ] {
+            assert_eq!(redact_url(raw), "postgres://<redacted>", "raw={raw}");
+        }
+
+        for (raw, expected) in [
+            (
+                "postgres://user:FAKE@localhost:5432/db?email=alice@example.com",
+                "postgres://<redacted>@localhost:5432/db?email=alice@example.com",
+            ),
+            (
+                "postgres://db.example.com/app?email=alice@example.com",
+                "postgres://db.example.com/app?email=alice@example.com",
+            ),
+            (
+                "postgres://[::1]:5432/db?email=alice@example.com",
+                "postgres://[::1]:5432/db?email=alice@example.com",
+            ),
+            (
+                "postgres://user:FAKE@db:5432/app?sslmode=require",
+                "postgres://<redacted>@db:5432/app?sslmode=require",
+            ),
+        ] {
+            assert_eq!(redact_url(raw), expected, "raw={raw}");
+        }
     }
 
     #[test]

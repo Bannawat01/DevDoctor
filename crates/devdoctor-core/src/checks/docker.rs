@@ -2,6 +2,7 @@ use crate::{
     catalog::FindingCode,
     model::{Confidence, Finding, FindingSpec, Project, Severity},
     probe::Probe,
+    redact::redact_text,
 };
 use std::{net::IpAddr, path::Path};
 
@@ -60,7 +61,7 @@ pub(crate) fn docker_findings(
 }
 
 fn docker_compose_diagnostics(path: &Path, probe: &dyn Probe) -> (Vec<Finding>, Vec<u16>) {
-    let Some(output) = probe.run(
+    let Some(output) = probe.run_unredacted(
         "docker",
         &["compose", "ps", "--all", "--format", "json"],
         Some(path),
@@ -80,7 +81,7 @@ pub(crate) fn docker_compose_active_ports(path: &Path, probe: &dyn Probe) -> Vec
     if !docker_context_is_local(probe) {
         return Vec::new();
     }
-    let Some(output) = probe.run(
+    let Some(output) = probe.run_unredacted(
         "docker",
         &["compose", "ps", "--all", "--format", "json"],
         Some(path),
@@ -151,9 +152,9 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
             }
         }
         let detail = if health.is_empty() {
-            format!("state={state}")
+            redact_text(&format!("state={state}"))
         } else {
-            format!("state={state},health={health}")
+            redact_text(&format!("state={state},health={health}"))
         };
         findings.push(Finding::new(FindingSpec {
             code: FindingCode::DockerServiceUnhealthy,
@@ -161,7 +162,7 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
             title: "Docker service is not healthy",
             component: "Docker",
             explanation: "A Compose service is not in a healthy running state.",
-            evidence: vec![format!("service={service}"), detail],
+            evidence: vec![redact_text(&format!("service={service}")), detail],
             confidence: Confidence::Confirmed,
             recommendation: "Inspect the service logs and configuration; DevDoctor does not restart containers.",
         }));
