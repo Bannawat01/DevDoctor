@@ -28,7 +28,7 @@ use std::path::Path;
 
 pub(crate) fn diagnose_with_probe(path: &Path, probe: &dyn Probe) -> Report {
     let project = detect_project_with_env(path, &|key| probe.env_var(key));
-    let mut findings = rust_findings(&project, probe);
+    let mut findings = rust_findings(path, &project, probe);
     findings.extend(node_domain_findings(path, &project, probe));
     findings.extend(go_findings(&project, probe));
     findings.extend(python_findings(path, &project, probe));
@@ -57,7 +57,7 @@ pub fn diagnose(path: &Path) -> Report {
 /// Run only Rust toolchain and PATH linker diagnostics.
 pub fn diagnose_rust(path: &Path) -> Report {
     let project = detect_project(path);
-    let findings = rust_findings(&project, &SystemProbe);
+    let findings = rust_findings(path, &project, &SystemProbe);
     Report { project, findings }
 }
 
@@ -85,7 +85,7 @@ pub fn diagnose_python(path: &Path) -> Report {
 /// Run only toolchain diagnostics (Rust, Node, Go, Python) without Docker, port, or environment checks.
 pub fn diagnose_toolchain(path: &Path) -> Report {
     let project = detect_project(path);
-    let mut findings = rust_findings(&project, &SystemProbe);
+    let mut findings = rust_findings(path, &project, &SystemProbe);
     findings.extend(node_domain_findings(path, &project, &SystemProbe));
     findings.extend(go_findings(&project, &SystemProbe));
     findings.extend(python_findings(path, &project, &SystemProbe));
