@@ -202,6 +202,7 @@ fn explain_handles_known_and_unknown_codes() {
         "NODE-PM-002",
         "ENV-VAR-001",
         "ENV-PLACEHOLDER-001",
+        "ENV-READ-001",
     ] {
         let output = devdoctor(&["explain", code]);
         assert_eq!(

@@ -153,7 +153,7 @@ contain credentials.
 | PATH | Effective search order, executable shadowing, Windows linker conflicts |
 | Docker | CLI/engine reachability, Compose services, unhealthy/exited states, mapped ports |
 | Ports | Relevant TCP conflicts and process ownership where the OS permits it |
-| Environment | Missing variables, placeholders, host/port inconsistencies, redaction |
+| Environment | Missing variables, placeholders, unreadable or UTF-16 env files, host/port inconsistencies, redaction |
 | PostgreSQL | Read-only endpoint reachability and Compose/DATABASE_URL mismatches |
 
 ## Platform support and limits

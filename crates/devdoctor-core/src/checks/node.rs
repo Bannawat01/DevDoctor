@@ -2,8 +2,9 @@ use crate::{
     catalog::FindingCode,
     model::{Confidence, Finding, FindingSpec, Project, Severity},
     probe::Probe,
+    project::read_config,
 };
-use std::{fs, path::Path};
+use std::path::Path;
 
 pub(crate) fn node_domain_findings(
     path: &Path,
@@ -35,7 +36,7 @@ pub(crate) fn node_domain_findings(
 }
 
 fn node_findings_with_version(path: &Path, detected_version: Option<&str>) -> Vec<Finding> {
-    let Ok(text) = fs::read_to_string(path.join("package.json")) else {
+    let Ok(text) = read_config(&path.join("package.json")) else {
         return Vec::new();
     };
     let Ok(package) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -316,6 +317,7 @@ fn matches_comparator(actual: (u64, u64, u64), comp: &str) -> bool {
 mod tests {
     use super::*;
     use crate::probe::MockProbe;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]

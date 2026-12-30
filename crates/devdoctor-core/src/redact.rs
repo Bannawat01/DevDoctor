@@ -1,5 +1,5 @@
-use crate::project::strip_env_export;
-use std::{collections::BTreeMap, env, fs, path::Path};
+use crate::project::{parse_env_entries, read_config};
+use std::{collections::BTreeMap, env, path::Path};
 
 /// Redact common secret key-value patterns (`password=`, `token=`, `api_key=`, etc.) from text.
 ///
@@ -249,21 +249,14 @@ pub(crate) fn sanitize_path_under(path: &str, home: &str) -> String {
 
 pub fn redacted_env(path: &Path) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
-    if let Ok(s) = fs::read_to_string(path.join(".env")) {
-        for l in s.lines() {
-            if let Some((k, v)) = l.split_once('=') {
-                let k = strip_env_export(k);
-                if !k.is_empty() && !k.starts_with('#') {
-                    m.insert(
-                        k.to_string(),
-                        if v.trim().is_empty() {
-                            "<empty>".into()
-                        } else {
-                            "<redacted>".into()
-                        },
-                    );
-                }
-            }
+    if let Ok(s) = read_config(&path.join(".env")) {
+        for (key, value) in parse_env_entries(&s) {
+            let shown = if value.trim().is_empty() {
+                "<empty>"
+            } else {
+                "<redacted>"
+            };
+            m.insert(key, shown.into());
         }
     }
     m
@@ -272,6 +265,7 @@ pub fn redacted_env(path: &Path) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]

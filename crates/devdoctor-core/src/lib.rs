@@ -23,10 +23,11 @@ use checks::{
     rust::rust_findings,
 };
 use probe::{Probe, SystemProbe};
+use project::detect_project_with_env;
 use std::path::Path;
 
 pub(crate) fn diagnose_with_probe(path: &Path, probe: &dyn Probe) -> Report {
-    let project = detect_project(path);
+    let project = detect_project_with_env(path, &|key| probe.env_var(key));
     let mut findings = rust_findings(&project, probe);
     findings.extend(node_domain_findings(path, &project, probe));
     findings.extend(go_findings(&project, probe));
@@ -113,7 +114,7 @@ pub fn diagnose_environment(path: &Path) -> Report {
 }
 
 pub(crate) fn diagnose_ports_with_probe(path: &Path, probe: &dyn Probe) -> Report {
-    let project = detect_project(path);
+    let project = detect_project_with_env(path, &|key| probe.env_var(key));
     let compose_ports = docker_compose_active_ports(path, probe);
     let findings = port_findings(&project.compose_ports, &compose_ports, probe);
     Report { project, findings }
