@@ -326,26 +326,18 @@ fn min_severity_does_not_print_healthy_when_warnings_are_hidden() {
     let parsed: serde_json::Value = serde_json::from_slice(&hidden_json.stdout).unwrap();
     assert!(parsed["findings"].as_array().unwrap().is_empty());
 
-    let rust_dir = tempfile::tempdir().unwrap();
-    fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
-    let info_only = Command::new(env!("CARGO_BIN_EXE_devdoctor"))
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .args([
-            "check",
-            "rust",
-            "--path",
-            rust_dir.path().to_str().unwrap(),
-            "--min-severity",
-            "warning",
-        ])
-        .output()
-        .expect("failed to execute devdoctor binary");
-    assert_eq!(info_only.status.code(), Some(0));
-    let info_stdout = String::from_utf8(info_only.stdout).unwrap();
-    assert!(
-        info_stdout.contains("Summary: healthy"),
-        "hiding info only should remain healthy: {info_stdout}"
-    );
+    // Healthy directory with no actionable findings remains healthy under --min-severity warning.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let healthy = devdoctor(&[
+        "doctor",
+        "--path",
+        empty_dir.path().to_str().unwrap(),
+        "--min-severity",
+        "warning",
+    ]);
+    assert_eq!(healthy.status.code(), Some(0));
+    let healthy_stdout = String::from_utf8(healthy.stdout).unwrap();
+    assert!(healthy_stdout.contains("Summary: healthy"));
 }
 
 #[test]

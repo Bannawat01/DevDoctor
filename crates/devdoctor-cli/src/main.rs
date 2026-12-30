@@ -76,6 +76,35 @@ fn resolve_directory(path: Option<PathBuf>) -> Result<PathBuf, i32> {
     Ok(dir)
 }
 
+fn format_summary(actionable_len: usize, info_len: usize, hidden_actionable: usize) -> String {
+    if actionable_len > 0 {
+        match (info_len > 0, hidden_actionable > 0) {
+            (false, false) => format!("Summary: {actionable_len} finding(s)"),
+            (true, false) => {
+                format!("Summary: {actionable_len} finding(s) ({info_len} info check(s))")
+            }
+            (false, true) => format!(
+                "Summary: {actionable_len} finding(s) ({hidden_actionable} hidden by --min-severity)"
+            ),
+            (true, true) => format!(
+                "Summary: {actionable_len} finding(s) ({info_len} info check(s), {hidden_actionable} hidden by --min-severity)"
+            ),
+        }
+    } else if hidden_actionable > 0 {
+        if info_len > 0 {
+            format!(
+                "Summary: 0 findings shown ({info_len} info check(s), {hidden_actionable} hidden by --min-severity)"
+            )
+        } else {
+            format!("Summary: 0 findings shown ({hidden_actionable} hidden by --min-severity)")
+        }
+    } else if info_len > 0 {
+        format!("Summary: healthy ({info_len} info check(s))")
+    } else {
+        "Summary: healthy".to_string()
+    }
+}
+
 fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSeverity) -> i32 {
     let hidden_actionable = report
         .findings
@@ -146,38 +175,11 @@ fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSev
                     println!("{}. {rec}", index + 1);
                 }
             }
-            if hidden_actionable > 0 && informational.is_empty() {
-                println!(
-                    "\nSummary: {} finding(s) ({hidden_actionable} hidden by --min-severity)",
-                    actionable.len()
-                );
-            } else if hidden_actionable > 0 {
-                println!(
-                    "\nSummary: {} finding(s) ({} info check(s), {hidden_actionable} hidden by --min-severity)",
-                    actionable.len(),
-                    informational.len()
-                );
-            } else if informational.is_empty() {
-                println!("\nSummary: {} finding(s)", actionable.len());
-            } else {
-                println!(
-                    "\nSummary: {} finding(s) ({} info check(s))",
-                    actionable.len(),
-                    informational.len()
-                );
-            }
-        } else if hidden_actionable > 0 && informational.is_empty() {
-            println!("\nSummary: 0 findings shown ({hidden_actionable} hidden by --min-severity)");
-        } else if hidden_actionable > 0 {
-            println!(
-                "\nSummary: 0 findings shown ({} info check(s), {hidden_actionable} hidden by --min-severity)",
-                informational.len()
-            );
-        } else if informational.is_empty() {
-            println!("\nSummary: healthy");
-        } else {
-            println!("\nSummary: healthy ({} info check(s))", informational.len());
         }
+        println!(
+            "\n{}",
+            format_summary(actionable.len(), informational.len(), hidden_actionable)
+        );
     }
 
     if filtered
@@ -298,4 +300,34 @@ fn main() {
         Command::Explain { code, list, json } => handle_explain(code, list, json),
     };
     std::process::exit(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_summary;
+
+    #[test]
+    fn summary_keeps_healthy_only_when_no_actionable_findings_are_hidden() {
+        assert_eq!(format_summary(0, 0, 0), "Summary: healthy");
+        assert_eq!(
+            format_summary(0, 2, 0),
+            "Summary: healthy (2 info check(s))"
+        );
+        assert_eq!(
+            format_summary(0, 0, 1),
+            "Summary: 0 findings shown (1 hidden by --min-severity)"
+        );
+        assert_eq!(
+            format_summary(0, 1, 2),
+            "Summary: 0 findings shown (1 info check(s), 2 hidden by --min-severity)"
+        );
+        assert_eq!(
+            format_summary(1, 0, 2),
+            "Summary: 1 finding(s) (2 hidden by --min-severity)"
+        );
+        assert_eq!(
+            format_summary(1, 1, 2),
+            "Summary: 1 finding(s) (1 info check(s), 2 hidden by --min-severity)"
+        );
+    }
 }
