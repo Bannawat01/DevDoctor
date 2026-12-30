@@ -2,10 +2,9 @@ use crate::{
     catalog::FindingCode,
     model::{Confidence, Finding, FindingSpec, Project, Severity},
     probe::Probe,
-    project::{parse_env_entries, parse_url_host_port},
+    project::{ConfigReadError, parse_env_entries, parse_url_host_port, read_config},
 };
 use std::{
-    fs,
     net::{IpAddr, SocketAddr},
     path::Path,
 };
@@ -17,6 +16,12 @@ pub(crate) fn environment_findings(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let env_path = path.join(".env");
+    let example_path = path.join(".env.example");
+    if example_path.is_file()
+        && let Err(error) = read_config(&example_path)
+    {
+        findings.push(unreadable_env_finding(".env.example", error));
+    }
     if !project.env_example.is_empty() && !env_path.is_file() {
         findings.push(Finding::new(FindingSpec {
             code: FindingCode::EnvMissing,
@@ -28,51 +33,10 @@ pub(crate) fn environment_findings(
             confidence: Confidence::Confirmed,
             recommendation: "Create .env from .env.example without committing secrets.",
         }));
-    } else if env_path.is_file()
-        && let Ok(env_content) = fs::read_to_string(&env_path)
-    {
-        let entries = parse_env_entries(&env_content);
-        if !project.env_example.is_empty() {
-            let mut missing_keys = Vec::new();
-            for key in &project.env_example {
-                if !entries.iter().any(|(present, _)| present == key) && !missing_keys.contains(key)
-                {
-                    missing_keys.push(key.clone());
-                }
-            }
-            if !missing_keys.is_empty() {
-                findings.push(Finding::new(FindingSpec {
-                    code: FindingCode::EnvVarMissing,
-                    severity: Severity::Warning,
-                    title: "Required .env variable is missing",
-                    component: "Environment",
-                    explanation: ".env is present but omits one or more keys declared in .env.example.",
-                    evidence: missing_keys,
-                    confidence: Confidence::Confirmed,
-                    recommendation: "Add the missing variable keys from .env.example to .env without committing secrets.",
-                }));
-            }
-        }
-        let mut placeholder_keys = Vec::new();
-        for (key, value) in &entries {
-            if is_placeholder_value(value) {
-                let item = format!("key={key}");
-                if !placeholder_keys.contains(&item) {
-                    placeholder_keys.push(item);
-                }
-            }
-        }
-        if !placeholder_keys.is_empty() {
-            findings.push(Finding::new(FindingSpec {
-                code: FindingCode::EnvPlaceholderValue,
-                severity: Severity::Warning,
-                title: ".env contains placeholder values",
-                component: "Environment",
-                explanation: "One or more .env variables still appear to hold placeholder values; values are withheld.",
-                evidence: placeholder_keys,
-                confidence: Confidence::Suspected,
-                recommendation: "Replace placeholder values in .env with real local configuration without committing secrets.",
-            }));
+    } else if env_path.is_file() {
+        match read_config(&env_path) {
+            Ok(content) => findings.extend(env_entry_findings(&content, project)),
+            Err(error) => findings.push(unreadable_env_finding(".env", error)),
         }
     }
     if let Some(url) = &project.database_url {
@@ -127,6 +91,66 @@ pub(crate) fn environment_findings(
         }));
     }
     findings
+}
+
+fn env_entry_findings(content: &str, project: &Project) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let entries = parse_env_entries(content);
+    if !project.env_example.is_empty() {
+        let mut missing_keys = Vec::new();
+        for key in &project.env_example {
+            if !entries.iter().any(|(present, _)| present == key) && !missing_keys.contains(key) {
+                missing_keys.push(key.clone());
+            }
+        }
+        if !missing_keys.is_empty() {
+            findings.push(Finding::new(FindingSpec {
+                    code: FindingCode::EnvVarMissing,
+                    severity: Severity::Warning,
+                    title: "Required .env variable is missing",
+                    component: "Environment",
+                    explanation: ".env is present but omits one or more keys declared in .env.example.",
+                    evidence: missing_keys,
+                    confidence: Confidence::Confirmed,
+                    recommendation: "Add the missing variable keys from .env.example to .env without committing secrets.",
+                }));
+        }
+    }
+    let mut placeholder_keys = Vec::new();
+    for (key, value) in &entries {
+        if is_placeholder_value(value) {
+            let item = format!("key={key}");
+            if !placeholder_keys.contains(&item) {
+                placeholder_keys.push(item);
+            }
+        }
+    }
+    if !placeholder_keys.is_empty() {
+        findings.push(Finding::new(FindingSpec {
+                code: FindingCode::EnvPlaceholderValue,
+                severity: Severity::Warning,
+                title: ".env contains placeholder values",
+                component: "Environment",
+                explanation: "One or more .env variables still appear to hold placeholder values; values are withheld.",
+                evidence: placeholder_keys,
+                confidence: Confidence::Suspected,
+                recommendation: "Replace placeholder values in .env with real local configuration without committing secrets.",
+            }));
+    }
+    findings
+}
+
+fn unreadable_env_finding(file: &str, error: ConfigReadError) -> Finding {
+    Finding::new(FindingSpec {
+        code: FindingCode::EnvUnreadable,
+        severity: Severity::Warning,
+        title: "Environment file could not be read",
+        component: "Environment",
+        explanation: "The file is not readable UTF-8 text, so its variables were not checked.",
+        evidence: vec![format!("file={file}"), format!("reason={}", error.reason())],
+        confidence: Confidence::Confirmed,
+        recommendation: "Check file permissions and save the file as UTF-8. Windows PowerShell 5.1 redirection can write UTF-16.",
+    })
 }
 
 fn is_placeholder_value(value: &str) -> bool {
@@ -367,5 +391,63 @@ mod tests {
                 .unwrap()
                 .contains("redis-pass")
         );
+    }
+
+    #[test]
+    fn unreadable_env_files_emit_env_read_001_instead_of_missing_keys() {
+        let utf16 = |text: &str, big_endian: bool| -> Vec<u8> {
+            std::iter::once(0xfeff_u16)
+                .chain(text.encode_utf16())
+                .flat_map(|unit| {
+                    if big_endian {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    }
+                })
+                .collect()
+        };
+        let text = "API_KEY=FAKE-SECRET\n";
+        for (bytes, reason) in [
+            (utf16(text, false), "reason=utf16"),
+            (utf16(text, true), "reason=utf16"),
+            (utf16(text, false)[2..].to_vec(), "reason=utf16"),
+            (b"API_KEY=FAKE-SECRET\xff\n".to_vec(), "reason=not_utf8"),
+        ] {
+            let d = tempdir().unwrap();
+            fs::write(d.path().join(".env.example"), "API_KEY=\n").unwrap();
+            fs::write(d.path().join(".env"), bytes).unwrap();
+            let project = detect_project(d.path());
+            let findings = environment_findings(d.path(), &project, &MockProbe::default());
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].code, "ENV-READ-001");
+            assert_eq!(findings[0].evidence, ["file=.env", reason]);
+            assert!(!format!("{findings:?}").contains("FAKE-SECRET"));
+        }
+
+        let example = tempdir().unwrap();
+        fs::write(example.path().join(".env.example"), utf16(text, false)).unwrap();
+        let project = detect_project(example.path());
+        let findings = environment_findings(example.path(), &project, &MockProbe::default());
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code, "ENV-READ-001");
+        assert_eq!(findings[0].evidence[0], "file=.env.example");
+    }
+
+    #[test]
+    fn only_the_effective_duplicate_value_is_checked_for_placeholders() {
+        for (content, expected) in [
+            ("API_KEY=changeme\nAPI_KEY=real\n", false),
+            ("API_KEY=real\nAPI_KEY=changeme\n", true),
+        ] {
+            let d = tempdir().unwrap();
+            fs::write(d.path().join(".env"), content).unwrap();
+            let project = detect_project(d.path());
+            let findings = environment_findings(d.path(), &project, &MockProbe::default());
+            assert_eq!(
+                findings.iter().any(|f| f.code == "ENV-PLACEHOLDER-001"),
+                expected
+            );
+        }
     }
 }
