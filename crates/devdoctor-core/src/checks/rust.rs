@@ -13,7 +13,8 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolchainFileState {
     None,
-    SafeChannel(String),
+    /// Safe to run in the project. `None` means the file keeps the default channel.
+    Safe(Option<String>),
     UnsafeCustomOrInvalid,
 }
 
@@ -39,9 +40,15 @@ fn parse_toml_toolchain(text: &str) -> ToolchainFileState {
     if toolchain.contains_key("path") {
         return ToolchainFileState::UnsafeCustomOrInvalid;
     }
-    match toolchain.get("channel").and_then(toml::Value::as_str) {
-        Some(channel) if is_safe_channel_name(channel) => {
-            ToolchainFileState::SafeChannel(channel.to_string())
+    match toolchain.get("channel") {
+        Some(toml::Value::String(channel)) if is_safe_channel_name(channel) => {
+            ToolchainFileState::Safe(Some(channel.clone()))
+        }
+        None if ["components", "targets", "profile"]
+            .iter()
+            .any(|key| toolchain.contains_key(*key)) =>
+        {
+            ToolchainFileState::Safe(None)
         }
         _ => ToolchainFileState::UnsafeCustomOrInvalid,
     }
@@ -61,7 +68,7 @@ fn inspect_toolchain_file(file: &Path, is_toml: bool) -> ToolchainFileState {
     }
     let trimmed = text.trim();
     if !trimmed.contains(['\r', '\n']) && is_safe_channel_name(trimmed) {
-        ToolchainFileState::SafeChannel(trimmed.to_string())
+        ToolchainFileState::Safe(Some(trimmed.to_string()))
     } else {
         ToolchainFileState::UnsafeCustomOrInvalid
     }
@@ -73,10 +80,32 @@ fn has_any_toolchain_file(dir: &Path) -> bool {
         .any(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| !meta.is_dir()))
 }
 
+/// Find the toolchain file that applies to a project.
+///
+/// The parents of a linked directory (Windows junction or symlink) differ from the parents of
+/// its target. On Windows rustup follows the path as given, elsewhere the resolved one, so both
+/// must be safe before anything runs in the project.
 fn detect_project_toolchain_file(project_path: &Path) -> ToolchainFileState {
-    let start = project_path
-        .canonicalize()
-        .unwrap_or_else(|_| project_path.to_path_buf());
+    let (Ok(given), Ok(resolved)) = (
+        std::path::absolute(project_path),
+        project_path.canonicalize(),
+    ) else {
+        return ToolchainFileState::UnsafeCustomOrInvalid;
+    };
+    let given = nearest_toolchain_file(&given);
+    let resolved = nearest_toolchain_file(&resolved);
+    if given == ToolchainFileState::UnsafeCustomOrInvalid
+        || resolved == ToolchainFileState::UnsafeCustomOrInvalid
+    {
+        ToolchainFileState::UnsafeCustomOrInvalid
+    } else if cfg!(windows) {
+        given
+    } else {
+        resolved
+    }
+}
+
+fn nearest_toolchain_file(start: &Path) -> ToolchainFileState {
     for dir in start.ancestors() {
         let toml_path = dir.join("rust-toolchain.toml");
         let legacy_path = dir.join("rust-toolchain");
@@ -226,7 +255,7 @@ pub(crate) fn rust_findings(path: &Path, project: &Project, probe: &dyn Probe) -
     let toolchain_state = detect_project_toolchain_file(path);
     let neutral_dir = matches!(
         toolchain_state,
-        ToolchainFileState::UnsafeCustomOrInvalid | ToolchainFileState::SafeChannel(_)
+        ToolchainFileState::UnsafeCustomOrInvalid | ToolchainFileState::Safe(_)
     )
     .then(|| neutral_command_dir(path));
 
@@ -235,14 +264,14 @@ pub(crate) fn rust_findings(path: &Path, project: &Project, probe: &dyn Probe) -
         ToolchainFileState::UnsafeCustomOrInvalid => {
             (neutral_dir.as_deref().unwrap_or(path), true, None)
         }
-        ToolchainFileState::SafeChannel(channel) => {
+        ToolchainFileState::Safe(channel) => {
             let neutral = neutral_dir.as_deref().unwrap_or(path);
             let rustup_allows_project = match probe.run("rustup", &["--version"], Some(neutral)) {
                 None => true,
                 Some(version) => parse_rustup_version(&version).is_some_and(|v| v >= (1, 28, 1)),
             };
             if rustup_allows_project {
-                (path, false, Some(channel.as_str()))
+                (path, false, Some(channel.as_deref().unwrap_or("default")))
             } else {
                 (neutral, false, None)
             }
@@ -287,7 +316,7 @@ pub(crate) fn rust_findings(path: &Path, project: &Project, probe: &dyn Probe) -
             severity: Severity::Error,
             title: "Project Rust toolchain unavailable",
             component: "Rust",
-            explanation: "The Rust toolchain declared by the project is not installed locally.",
+            explanation: "The Rust toolchain declared by the project is not installed or not usable.",
             evidence: vec![format!("project_toolchain={channel}")],
             confidence: Confidence::Confirmed,
             recommendation: "Install the declared toolchain with `rustup toolchain install` or update the project toolchain file; DevDoctor does not install toolchains.",
@@ -539,6 +568,10 @@ mod tests {
             .find(|f| f.code == "RUST-TOOLCHAIN-001")
             .unwrap_or_else(|| panic!("expected RUST-TOOLCHAIN-001: {:?}", report.findings));
         assert_eq!(tc_finding.severity, Severity::Error);
+        assert_eq!(
+            tc_finding.explanation,
+            "The Rust toolchain declared by the project is not installed or not usable."
+        );
         assert!(
             tc_finding
                 .evidence
@@ -642,5 +675,127 @@ mod tests {
         };
         let findings = rust_findings(d.path(), &project, &probe);
         assert!(findings.iter().any(|f| f.code == "RUST-CARGO-001"));
+    }
+
+    fn link_directory(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            // Unlike a symlink, a junction needs no special privileges.
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "mklink failed: {output:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn unlink_directory(link: &Path) {
+        // Neither call follows the link, so the target directory is left alone.
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+    }
+
+    fn working_rust_probe() -> MockProbe {
+        MockProbe::default()
+            .with_output("rustup", &["--version"], Some("rustup 1.29.3 (hash date)"))
+            .with_output(
+                "rustc",
+                &["-vV"],
+                Some("rustc 1.99.1\nhost: x86_64-unknown-linux-gnu\n"),
+            )
+            .with_output("cargo", &["--version"], Some("cargo 1.99.1"))
+    }
+
+    #[test]
+    fn custom_toolchain_above_a_linked_project_is_not_executed() {
+        // rustup looks at the parents of the path it was given, not of the link target.
+        for unsafe_parent_is_real in [false, true] {
+            let real_parent = tempdir().unwrap();
+            let link_parent = tempdir().unwrap();
+            let real = real_parent.path().join("app");
+            let link = link_parent.path().join("link");
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+            let unsafe_parent = if unsafe_parent_is_real {
+                &real_parent
+            } else {
+                &link_parent
+            };
+            fs::write(
+                unsafe_parent.path().join("rust-toolchain.toml"),
+                "[toolchain]\npath = \"/opt/custom-rust\"\n",
+            )
+            .unwrap();
+            link_directory(&link, &real);
+
+            let probe = working_rust_probe();
+            let report = crate::diagnose_with_probe(&link, &probe);
+            unlink_directory(&link);
+            assert!(real.join("Cargo.toml").is_file());
+
+            for tool in ["rustc", "cargo"] {
+                let calls = probe.calls_for(tool);
+                assert!(!calls.is_empty());
+                assert!(
+                    calls.iter().all(|(_, dir)| dir.as_deref() != Some(&link)),
+                    "{tool} ran in the linked project (real parent unsafe: {unsafe_parent_is_real})"
+                );
+            }
+            assert!(
+                report.findings[0]
+                    .evidence
+                    .iter()
+                    .any(|item| item == "project_toolchain=custom_path_not_executed")
+            );
+        }
+    }
+
+    #[test]
+    fn toolchain_file_without_channel_or_path_runs_in_project_dir() {
+        for (name, content) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\ncomponents = [\"clippy\"]\n",
+            ),
+            ("rust-toolchain", "[toolchain]\nprofile = \"minimal\"\n"),
+        ] {
+            let d = tempdir().unwrap();
+            fs::write(d.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+            fs::write(d.path().join(name), content).unwrap();
+            let probe = working_rust_probe();
+            let report = crate::diagnose_with_probe(d.path(), &probe);
+            for tool in ["rustc", "cargo"] {
+                assert!(
+                    probe
+                        .calls_for(tool)
+                        .iter()
+                        .all(|(_, dir)| dir.as_deref() == Some(d.path())),
+                    "{name}: {tool} must run in the project"
+                );
+            }
+            assert_eq!(report.findings[0].code, "RUST-TOOLCHAIN-OK");
+            assert!(report.findings[0].evidence.is_empty(), "{name}");
+
+            // It may install missing components, so an old rustup must not run in the project.
+            let probe = working_rust_probe().with_output(
+                "rustup",
+                &["--version"],
+                Some("rustup 1.27.1 (hash date)"),
+            );
+            crate::diagnose_with_probe(d.path(), &probe);
+            assert!(
+                probe
+                    .calls_for("rustc")
+                    .iter()
+                    .all(|(_, dir)| dir.as_deref() != Some(d.path())),
+                "{name}: old rustup ran in the project"
+            );
+        }
     }
 }

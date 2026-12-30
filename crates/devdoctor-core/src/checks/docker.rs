@@ -198,7 +198,9 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
             redact_text(&format!("state={state},health={health}"))
         };
         let mut evidence = vec![redact_text(&format!("service={service}")), detail];
-        if let Some(code) = exit_code {
+        if state == "exited"
+            && let Some(code) = exit_code
+        {
             evidence.push(format!("exit_code={code}"));
         }
         findings.push(Finding::new(FindingSpec {
@@ -433,9 +435,16 @@ mod tests {
             r#"{"Service":"worker","State":"exited","ExitCode":137,"Health":"","Publishers":null}"#,
             "\n",
             r#"{"Service":"legacy","State":"exited","Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"api","State":"running","ExitCode":0,"Health":"unhealthy","Publishers":null}"#,
         );
         let (findings, _) = parse_docker_compose_output(output);
-        assert_eq!(findings.len(), 2, "findings={findings:?}");
+        assert_eq!(findings.len(), 3, "findings={findings:?}");
+        assert_eq!(
+            findings[2].evidence,
+            ["service=api", "state=running,health=unhealthy"],
+            "a running container has no meaningful exit code"
+        );
         assert!(
             !findings
                 .iter()
