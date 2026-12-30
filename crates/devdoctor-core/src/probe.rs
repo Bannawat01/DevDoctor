@@ -101,6 +101,7 @@ fn system_command(program: &str, args: &[&str], dir: Option<&Path>) -> Command {
     let mut command = Command::new(program);
     command
         .args(args)
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .current_dir(dir.unwrap_or_else(|| Path::new(".")));
     command
 }
@@ -349,9 +350,14 @@ fn run_command_outcome(
 }
 
 #[cfg(test)]
+type ProbeCallWithDir = (String, Vec<String>, Option<std::path::PathBuf>);
+
+#[cfg(test)]
 pub(crate) struct MockProbe {
     pub calls: std::cell::RefCell<Vec<(String, Vec<String>)>>,
+    pub calls_with_dir: std::cell::RefCell<Vec<ProbeCallWithDir>>,
     pub outputs: std::collections::BTreeMap<(String, Vec<String>), Option<String>>,
+    pub dir_outputs: std::collections::BTreeMap<ProbeCallWithDir, Option<String>>,
     pub outcomes: std::collections::BTreeMap<(String, Vec<String>), CommandOutcome>,
     pub env_vars: std::collections::BTreeMap<String, String>,
     pub path_entries: Vec<String>,
@@ -365,7 +371,9 @@ impl Default for MockProbe {
     fn default() -> Self {
         Self {
             calls: std::cell::RefCell::new(Vec::new()),
+            calls_with_dir: std::cell::RefCell::new(Vec::new()),
             outputs: std::collections::BTreeMap::new(),
+            dir_outputs: std::collections::BTreeMap::new(),
             outcomes: std::collections::BTreeMap::new(),
             env_vars: std::collections::BTreeMap::new(),
             path_entries: Vec::new(),
@@ -383,6 +391,24 @@ impl MockProbe {
             (
                 program.to_string(),
                 args.iter().map(|s| s.to_string()).collect(),
+            ),
+            output.map(str::to_string),
+        );
+        self
+    }
+
+    pub fn with_output_in_dir(
+        mut self,
+        program: &str,
+        args: &[&str],
+        dir: Option<&Path>,
+        output: Option<&str>,
+    ) -> Self {
+        self.dir_outputs.insert(
+            (
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+                dir.map(Path::to_path_buf),
             ),
             output.map(str::to_string),
         );
@@ -407,17 +433,38 @@ impl MockProbe {
             .filter(|(prog, _)| prog == program)
             .count()
     }
+
+    pub fn calls_for(&self, program: &str) -> Vec<(Vec<String>, Option<std::path::PathBuf>)> {
+        self.calls_with_dir
+            .borrow()
+            .iter()
+            .filter(|(prog, _, _)| prog == program)
+            .map(|(_, args, dir)| (args.clone(), dir.clone()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 impl Probe for MockProbe {
-    fn run(&self, program: &str, args: &[&str], _dir: Option<&Path>) -> Option<String> {
-        let key = (
+    fn run(&self, program: &str, args: &[&str], dir: Option<&Path>) -> Option<String> {
+        let args_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let dir_buf = dir.map(Path::to_path_buf);
+        self.calls
+            .borrow_mut()
+            .push((program.to_string(), args_vec.clone()));
+        self.calls_with_dir.borrow_mut().push((
             program.to_string(),
-            args.iter().map(|s| s.to_string()).collect(),
-        );
-        self.calls.borrow_mut().push(key.clone());
-        self.outputs.get(&key).cloned().flatten()
+            args_vec.clone(),
+            dir_buf.clone(),
+        ));
+        let dir_key = (program.to_string(), args_vec.clone(), dir_buf);
+        if let Some(output) = self.dir_outputs.get(&dir_key) {
+            return output.clone();
+        }
+        self.outputs
+            .get(&(program.to_string(), args_vec))
+            .cloned()
+            .flatten()
     }
 
     fn run_unredacted(

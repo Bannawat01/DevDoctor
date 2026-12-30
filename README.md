@@ -148,7 +148,7 @@ contain credentials.
 | Area | What DevDoctor checks |
 |---|---|
 | Project detection | Cargo, Rust toolchains, Node manifests/lockfiles, Compose, env files |
-| Rust | `rustc`/`cargo` availability, host target MSVC/GNU mismatch, Windows `link.exe` PATH resolution |
+| Rust | `rustc`/`cargo` availability, project toolchain compatibility, Windows MSVC `link.exe` PATH resolution |
 | Node | Node version, `engines.node` ranges, npm/pnpm/yarn/bun lockfiles, `packageManager` consistency, PnP/monorepo-aware dependency checks |
 | PATH | Effective search order, executable shadowing, Windows linker conflicts |
 | Docker | CLI/engine reachability, Compose services, unhealthy/exited states, mapped ports |

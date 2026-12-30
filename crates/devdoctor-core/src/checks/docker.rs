@@ -150,7 +150,13 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
+        let exit_code = container
+            .get("ExitCode")
+            .and_then(serde_json::Value::as_i64);
         if service.is_empty() {
+            continue;
+        }
+        if state == "exited" && exit_code == Some(0) {
             continue;
         }
         if state == "running" {
@@ -191,13 +197,17 @@ pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u1
         } else {
             redact_text(&format!("state={state},health={health}"))
         };
+        let mut evidence = vec![redact_text(&format!("service={service}")), detail];
+        if let Some(code) = exit_code {
+            evidence.push(format!("exit_code={code}"));
+        }
         findings.push(Finding::new(FindingSpec {
             code: FindingCode::DockerServiceUnhealthy,
             severity: Severity::Warning,
             title: "Docker service is not healthy",
             component: "Docker",
             explanation: "A Compose service is not in a healthy running state.",
-            evidence: vec![redact_text(&format!("service={service}")), detail],
+            evidence,
             confidence: Confidence::Confirmed,
             recommendation: "Inspect the service logs and configuration; DevDoctor does not restart containers.",
         }));
@@ -411,6 +421,44 @@ mod tests {
             }),
             "docker compose must not be called when DOCKER_HOST is remote: {:?}",
             probe.calls.borrow()
+        );
+    }
+
+    #[test]
+    fn exited_zero_container_is_not_unhealthy_while_nonzero_and_missing_exit_code_report_evidence()
+    {
+        let output = concat!(
+            r#"{"Service":"migrate","State":"exited","ExitCode":0,"Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"worker","State":"exited","ExitCode":137,"Health":"","Publishers":null}"#,
+            "\n",
+            r#"{"Service":"legacy","State":"exited","Health":"","Publishers":null}"#,
+        );
+        let (findings, _) = parse_docker_compose_output(output);
+        assert_eq!(findings.len(), 2, "findings={findings:?}");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.evidence.iter().any(|e| e == "service=migrate")),
+            "ExitCode=0 container must not trigger DOCKER-SERVICE-001: {findings:?}"
+        );
+        let worker = findings
+            .iter()
+            .find(|f| f.evidence.iter().any(|e| e == "service=worker"))
+            .expect("expected worker finding");
+        assert!(
+            worker.evidence.iter().any(|e| e == "exit_code=137"),
+            "expected exit_code=137 in {:?}",
+            worker.evidence
+        );
+        let legacy = findings
+            .iter()
+            .find(|f| f.evidence.iter().any(|e| e == "service=legacy"))
+            .expect("expected legacy finding");
+        assert!(
+            !legacy.evidence.iter().any(|e| e.starts_with("exit_code=")),
+            "missing ExitCode must not fabricate exit_code=: {:?}",
+            legacy.evidence
         );
     }
 }

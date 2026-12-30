@@ -287,3 +287,126 @@ fn min_severity_filters_findings_and_exit_codes() {
     let env_parsed: serde_json::Value = serde_json::from_slice(&env_out.stdout).unwrap();
     assert!(env_parsed["findings"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn min_severity_does_not_print_healthy_when_warnings_are_hidden() {
+    let env_dir = tempfile::tempdir().unwrap();
+    fs::write(env_dir.path().join(".env.example"), "API_KEY=\n").unwrap();
+
+    let hidden_human = devdoctor(&[
+        "check",
+        "env",
+        "--path",
+        env_dir.path().to_str().unwrap(),
+        "--min-severity",
+        "error",
+    ]);
+    assert_eq!(hidden_human.status.code(), Some(0));
+    let stdout = String::from_utf8(hidden_human.stdout).unwrap();
+    assert!(
+        !stdout.to_ascii_lowercase().contains("healthy"),
+        "must not print healthy when warnings are hidden: {stdout}"
+    );
+    assert!(stdout.contains('1'), "expected hidden count 1: {stdout}");
+    assert!(
+        stdout.to_ascii_lowercase().contains("hidden"),
+        "expected hidden label: {stdout}"
+    );
+
+    let hidden_json = devdoctor(&[
+        "check",
+        "env",
+        "--path",
+        env_dir.path().to_str().unwrap(),
+        "--min-severity",
+        "error",
+        "--json",
+    ]);
+    assert_eq!(hidden_json.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&hidden_json.stdout).unwrap();
+    assert!(parsed["findings"].as_array().unwrap().is_empty());
+
+    let rust_dir = tempfile::tempdir().unwrap();
+    fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+    let info_only = Command::new(env!("CARGO_BIN_EXE_devdoctor"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args([
+            "check",
+            "rust",
+            "--path",
+            rust_dir.path().to_str().unwrap(),
+            "--min-severity",
+            "warning",
+        ])
+        .output()
+        .expect("failed to execute devdoctor binary");
+    assert_eq!(info_only.status.code(), Some(0));
+    let info_stdout = String::from_utf8(info_only.stdout).unwrap();
+    assert!(
+        info_stdout.contains("Summary: healthy"),
+        "hiding info only should remain healthy: {info_stdout}"
+    );
+}
+
+#[test]
+fn check_rust_reports_uninstalled_project_toolchain_without_auto_installing() {
+    let Ok(before_output) = Command::new("rustup").args(["toolchain", "list"]).output() else {
+        return;
+    };
+    if !before_output.status.success() {
+        return;
+    }
+    let before = String::from_utf8(before_output.stdout).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+    fs::write(
+        dir.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.10.0\"\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_devdoctor"))
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .args([
+            "check",
+            "rust",
+            "--path",
+            dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("failed to execute devdoctor binary");
+
+    let after_output = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .unwrap();
+    let after = String::from_utf8(after_output.stdout).unwrap();
+    assert_eq!(after, before, "rustup toolchain list changed during test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = parsed["findings"].as_array().unwrap();
+    let tc = findings
+        .iter()
+        .find(|f| f["code"] == "RUST-TOOLCHAIN-001")
+        .unwrap_or_else(|| panic!("expected RUST-TOOLCHAIN-001: {findings:?}"));
+    assert!(
+        tc["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == "project_toolchain=1.10.0"),
+        "expected project_toolchain=1.10.0 evidence: {tc:?}"
+    );
+    assert!(
+        tc["recommendation"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rustup toolchain install"),
+        "expected rustup toolchain install recommendation: {tc:?}"
+    );
+    assert!(!findings.iter().any(|f| f["code"] == "RUST-CARGO-001"));
+    assert!(!findings.iter().any(|f| f["code"] == "RUST-TOOLCHAIN-OK"));
+}

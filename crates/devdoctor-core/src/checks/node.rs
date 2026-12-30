@@ -223,7 +223,14 @@ fn tokenize_comparators(branch: &str) -> Vec<String> {
     let mut i = 0;
     while i < raw.len() {
         let token = raw[i];
-        if matches!(token, ">=" | "<=" | ">" | "<" | "=" | "^" | "~") && i + 1 < raw.len() {
+        if i + 2 < raw.len()
+            && raw[i + 1] == "-"
+            && !matches!(token, ">=" | "<=" | ">" | "<" | "=" | "^" | "~" | "-")
+        {
+            out.push(format!(">={token}"));
+            out.push(format!("<={}", raw[i + 2]));
+            i += 3;
+        } else if matches!(token, ">=" | "<=" | ">" | "<" | "=" | "^" | "~") && i + 1 < raw.len() {
             out.push(format!("{token}{}", raw[i + 1]));
             i += 2;
         } else {
@@ -343,6 +350,36 @@ mod tests {
         assert!(node_version_satisfies((20, 11, 1), ">= 18 < 22"));
         assert!(!node_version_satisfies((22, 0, 0), ">=18 <22"));
         assert!(node_version_satisfies((20, 0, 0), "20"));
+    }
+
+    #[test]
+    fn node_engine_matcher_supports_hyphen_ranges() {
+        let cases = [
+            ("18 - 22", true, true, false),
+            ("18.0.0 - 22.17.0", true, false, false),
+            ("18 - 22.18", true, true, false),
+            ("18.x - 20.x", true, false, false),
+            ("v18 - v22", true, true, false),
+            ("16 - 18 || 20 - 22", true, true, false),
+            ("20 - 21", false, false, false),
+        ];
+        for (spec, expect_18, expect_22_18, expect_23) in cases {
+            assert_eq!(
+                node_version_satisfies((18, 0, 0), spec),
+                expect_18,
+                "spec={spec:?} version=18.0.0"
+            );
+            assert_eq!(
+                node_version_satisfies((22, 18, 0), spec),
+                expect_22_18,
+                "spec={spec:?} version=22.18.0"
+            );
+            assert_eq!(
+                node_version_satisfies((23, 0, 0), spec),
+                expect_23,
+                "spec={spec:?} version=23.0.0"
+            );
+        }
     }
 
     #[test]

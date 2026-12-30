@@ -77,6 +77,14 @@ fn resolve_directory(path: Option<PathBuf>) -> Result<PathBuf, i32> {
 }
 
 fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSeverity) -> i32 {
+    let hidden_actionable = report
+        .findings
+        .iter()
+        .filter(|f| {
+            !min_severity.matches(&f.severity)
+                && matches!(f.severity, Severity::Error | Severity::Warning)
+        })
+        .count();
     let filtered = Report {
         project: report.project.clone(),
         findings: report
@@ -138,7 +146,18 @@ fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSev
                     println!("{}. {rec}", index + 1);
                 }
             }
-            if informational.is_empty() {
+            if hidden_actionable > 0 && informational.is_empty() {
+                println!(
+                    "\nSummary: {} finding(s) ({hidden_actionable} hidden by --min-severity)",
+                    actionable.len()
+                );
+            } else if hidden_actionable > 0 {
+                println!(
+                    "\nSummary: {} finding(s) ({} info check(s), {hidden_actionable} hidden by --min-severity)",
+                    actionable.len(),
+                    informational.len()
+                );
+            } else if informational.is_empty() {
                 println!("\nSummary: {} finding(s)", actionable.len());
             } else {
                 println!(
@@ -147,6 +166,13 @@ fn render_report_and_exit_code(report: &Report, json: bool, min_severity: MinSev
                     informational.len()
                 );
             }
+        } else if hidden_actionable > 0 && informational.is_empty() {
+            println!("\nSummary: 0 findings shown ({hidden_actionable} hidden by --min-severity)");
+        } else if hidden_actionable > 0 {
+            println!(
+                "\nSummary: 0 findings shown ({} info check(s), {hidden_actionable} hidden by --min-severity)",
+                informational.len()
+            );
         } else if informational.is_empty() {
             println!("\nSummary: healthy");
         } else {
