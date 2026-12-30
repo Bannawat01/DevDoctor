@@ -1,21 +1,27 @@
 use crate::{
     catalog::FindingCode,
     model::{Confidence, Finding, FindingSpec, Project, Severity},
-    probe::Probe,
+    probe::{COMPOSE_PS_OUTPUT_LIMIT, CommandOutcome, Probe},
     redact::redact_text,
 };
 use std::{net::IpAddr, path::Path};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ComposePortState {
+    pub active_ports: Vec<u16>,
+    pub incomplete: bool,
+}
 
 pub(crate) fn docker_findings(
     path: &Path,
     project: &Project,
     probe: &dyn Probe,
-) -> (Vec<Finding>, Vec<u16>) {
+) -> (Vec<Finding>, ComposePortState) {
     if !project.stack.iter().any(|s| s == "Docker") {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), ComposePortState::default());
     }
     let mut findings = Vec::new();
-    let mut active_compose_ports = Vec::new();
+    let mut active_compose_ports = ComposePortState::default();
     if probe.run("docker", &["--version"], None).is_none() {
         findings.push(Finding::new(FindingSpec {
             code: FindingCode::DockerEngineUnavailable,
@@ -60,35 +66,64 @@ pub(crate) fn docker_findings(
     (findings, active_compose_ports)
 }
 
-fn docker_compose_diagnostics(path: &Path, probe: &dyn Probe) -> (Vec<Finding>, Vec<u16>) {
-    let Some(output) = probe.run_unredacted(
+fn docker_compose_diagnostics(path: &Path, probe: &dyn Probe) -> (Vec<Finding>, ComposePortState) {
+    let outcome = probe.run_unredacted(
         "docker",
         &["compose", "ps", "--all", "--format", "json"],
         Some(path),
-    ) else {
-        return (Vec::new(), Vec::new());
+        COMPOSE_PS_OUTPUT_LIMIT,
+    );
+    let (output, incomplete) = match outcome {
+        CommandOutcome::Success(output) => (output, false),
+        CommandOutcome::Truncated(output) => (output, true),
+        CommandOutcome::TimedOut => {
+            return (
+                Vec::new(),
+                ComposePortState {
+                    active_ports: Vec::new(),
+                    incomplete: true,
+                },
+            );
+        }
+        CommandOutcome::Failed => return (Vec::new(), ComposePortState::default()),
     };
     let (findings, published_ports) = parse_docker_compose_output(&output);
     let local_ports = if docker_context_is_local(probe) {
-        published_ports
+        ComposePortState {
+            active_ports: published_ports,
+            incomplete,
+        }
     } else {
-        Vec::new()
+        ComposePortState::default()
     };
     (findings, local_ports)
 }
 
-pub(crate) fn docker_compose_active_ports(path: &Path, probe: &dyn Probe) -> Vec<u16> {
+pub(crate) fn docker_compose_active_ports(path: &Path, probe: &dyn Probe) -> ComposePortState {
     if !docker_context_is_local(probe) {
-        return Vec::new();
+        return ComposePortState::default();
     }
-    let Some(output) = probe.run_unredacted(
+    let outcome = probe.run_unredacted(
         "docker",
         &["compose", "ps", "--all", "--format", "json"],
         Some(path),
-    ) else {
-        return Vec::new();
+        COMPOSE_PS_OUTPUT_LIMIT,
+    );
+    let (output, incomplete) = match outcome {
+        CommandOutcome::Success(output) => (output, false),
+        CommandOutcome::Truncated(output) => (output, true),
+        CommandOutcome::TimedOut => {
+            return ComposePortState {
+                active_ports: Vec::new(),
+                incomplete: true,
+            };
+        }
+        CommandOutcome::Failed => return ComposePortState::default(),
     };
-    parse_docker_compose_output(&output).1
+    ComposePortState {
+        active_ports: parse_docker_compose_output(&output).1,
+        incomplete,
+    }
 }
 
 pub(crate) fn parse_docker_compose_output(output: &str) -> (Vec<Finding>, Vec<u16>) {
@@ -310,7 +345,8 @@ mod tests {
         let (findings, ports) = docker_findings(Path::new("."), &project, &probe);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "DOCKER-REMOTE-001");
-        assert!(ports.is_empty());
+        assert!(ports.active_ports.is_empty());
+        assert!(!ports.incomplete);
     }
 
     #[test]
@@ -352,7 +388,8 @@ mod tests {
         let (findings, ports) = docker_findings(Path::new("."), &project, &probe);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "DOCKER-REMOTE-001");
-        assert!(ports.is_empty());
+        assert!(ports.active_ports.is_empty());
+        assert!(!ports.incomplete);
         assert!(
             probe.calls.borrow().iter().all(|(prog, args)| {
                 !(prog == "docker"
@@ -366,7 +403,8 @@ mod tests {
 
         probe.calls.borrow_mut().clear();
         let active_ports = docker_compose_active_ports(Path::new("."), &probe);
-        assert!(active_ports.is_empty());
+        assert!(active_ports.active_ports.is_empty());
+        assert!(!active_ports.incomplete);
         assert!(
             probe.calls.borrow().iter().all(|(prog, args)| {
                 !(prog == "docker" && args.first().is_some_and(|arg| arg == "compose"))
